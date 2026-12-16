@@ -74,7 +74,7 @@ use crate::providers::code_actions::create_code_actions;
 use crate::providers::completion::{fmt_release_age, get_completions};
 use crate::providers::diagnostics::{PackageFilters, VulnSources, create_diagnostics};
 use crate::providers::document_links::create_document_links;
-use crate::providers::inlay_hints::create_inlay_hint;
+use crate::providers::inlay_hints::create_configured_inlay_hint;
 use crate::registries::cargo_sparse::CargoSparseRegistry;
 use crate::registries::crates_io::CratesIoRegistry;
 use crate::registries::go_proxy::GoProxyRegistry;
@@ -1960,15 +1960,12 @@ impl LanguageServer for DepsyBackend {
         // Read config values and drop the guard immediately so it doesn't cross await points.
         // A poisoned lock still holds the configuration, so the hints and the ignore list
         // stay as configured.
-        let (show_up_to_date, deprecated) = {
+        let (inlay_hints, deprecated) = {
             let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
             if !config.inlay_hints.enabled {
                 return Ok(Some(vec![]));
             }
-            (
-                config.inlay_hints.show_up_to_date,
-                config.deprecated.clone(),
-            )
+            (config.inlay_hints.clone(), config.deprecated.clone())
         };
         let ignored_packages = ignored_packages(&self.config);
 
@@ -2031,12 +2028,12 @@ impl LanguageServer for DepsyBackend {
             .into_iter()
             .zip(version_infos)
             .filter_map(|(dep, version_info)| {
-                create_inlay_hint(
+                create_configured_inlay_hint(
                     &dep,
                     version_info.as_ref(),
                     file_type,
                     deprecated.hints(),
-                    show_up_to_date,
+                    &inlay_hints,
                 )
             })
             .collect();

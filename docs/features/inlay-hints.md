@@ -42,6 +42,18 @@ tokio = "1.35.0"      -> 1.36.0
 
 The `-> X.Y.Z` format shows the latest version available. Click the code action to update.
 
+### npm version breakdown
+
+Set `lsp.depsy.initialization_options.inlay_hints.show_version_breakdown` to `true` in Zed to see more update options in `package.json`. This setting defaults to `false`.
+
+```text
+"example": "1.2.3"  ↑ latest 3.0.0 | ↑ major 2.8.1 | ↑ minor 1.9.0 | ↑ patch 1.2.5
+```
+
+Depsy uses the resolved version when available, otherwise the version in the manifest (including simple `^` and `~` ranges). It shows the npm `latest` tag first, then the highest stable release in the next available major, the current major, and the current minor. It skips duplicates, prereleases and releases above `latest`. Specs without a usable version keep the standard hint.
+
+The extra targets come from cached metadata. Update actions still target `latest`.
+
 ### Vulnerabilities Detected
 
 ```text

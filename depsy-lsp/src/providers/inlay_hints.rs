@@ -24,7 +24,7 @@ use std::borrow::Cow;
 
 use tower_lsp::lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, Position};
 
-use crate::config::DeprecatedFilter;
+use crate::config::{DeprecatedFilter, InlayHintsConfig};
 use crate::file_types::FileType;
 use crate::parsers::npm_lock::npm_spec_range;
 use crate::registries::{VersionInfo, VulnerabilitySeverity};
@@ -97,6 +97,25 @@ pub fn create_inlay_hint(
     deprecated: DeprecatedFilter<'_>,
     show_up_to_date: bool,
 ) -> Option<InlayHint> {
+    create_configured_inlay_hint(
+        dep,
+        version_info,
+        file_type,
+        deprecated,
+        &InlayHintsConfig {
+            show_up_to_date,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn create_configured_inlay_hint(
+    dep: &Dependency,
+    version_info: Option<&VersionInfo>,
+    file_type: FileType,
+    deprecated: DeprecatedFilter<'_>,
+    config: &InlayHintsConfig,
+) -> Option<InlayHint> {
     let status = match version_info {
         Some(info) => compare_versions(dep.effective_version(), info),
         None => VersionStatus::Unknown,
@@ -132,7 +151,7 @@ pub fn create_inlay_hint(
         dep,
         version_info,
         file_type,
-        show_up_to_date,
+        config,
     )?;
 
     Some(InlayHint {
@@ -150,6 +169,56 @@ pub fn create_inlay_hint(
     })
 }
 
+/// Pick the highest stable release in each lane. The major lane stops at the
+/// next published major, even when the latest tag is several majors ahead.
+fn npm_version_breakdown(current: &str, latest: &str, versions: &[String]) -> Option<String> {
+    use semver::Version;
+
+    let spec = npm_spec_range(current).trim();
+    let base = spec.strip_prefix(['^', '~', '=']).unwrap_or(spec).trim();
+    let current = Version::parse(base).ok()?;
+    let latest = Version::parse(latest).ok()?;
+    if !latest.pre.is_empty() || !latest.cmp_precedence(&current).is_gt() {
+        return None;
+    }
+
+    let mut major: Option<Version> = None;
+    let mut minor = None;
+    let mut patch = None;
+    for version in versions.iter().filter_map(|s| Version::parse(s).ok()) {
+        if !version.pre.is_empty()
+            || !version.cmp_precedence(&current).is_gt()
+            || version.cmp_precedence(&latest).is_gt()
+        {
+            continue;
+        }
+        if version.major > current.major {
+            if major.as_ref().is_none_or(|next| {
+                version.major < next.major || (version.major == next.major && version > *next)
+            }) {
+                major = Some(version);
+            }
+        } else if version.minor > current.minor {
+            if minor.as_ref().is_none_or(|best| version > *best) {
+                minor = Some(version);
+            }
+        } else if version.patch > current.patch && patch.as_ref().is_none_or(|best| version > *best)
+        {
+            patch = Some(version);
+        }
+    }
+
+    let mut label = format!("↑ latest {latest}");
+    for (name, target) in [("major", major), ("minor", minor), ("patch", patch)] {
+        if let Some(version) = target
+            && version.cmp_precedence(&latest).is_ne()
+        {
+            write!(label, " | ↑ {name} {version}").ok()?;
+        }
+    }
+    Some(label)
+}
+
 /// Create label and tooltip based on version status and vulnerabilities
 fn create_hint_label_and_tooltip(
     status: &VersionStatus,
@@ -158,7 +227,7 @@ fn create_hint_label_and_tooltip(
     dep: &Dependency,
     version_info: Option<&VersionInfo>,
     file_type: FileType,
-    show_up_to_date: bool,
+    config: &InlayHintsConfig,
 ) -> Option<(String, Option<String>)> {
     let dep_name = &*dep.name;
 
@@ -197,6 +266,17 @@ fn create_hint_label_and_tooltip(
     let dep_version = dep.effective_version();
     tracing::debug!("Not a local dependency: {dep_name} with version '{dep_version}'",);
 
+    let update_label = |latest: &str| {
+        if config.show_version_breakdown
+            && file_type == FileType::Npm
+            && let Some(info) = version_info
+            && let Some(label) = npm_version_breakdown(dep_version, latest, &info.versions)
+        {
+            return label;
+        }
+        format!("-> {latest}")
+    };
+
     // Handle yanked versions (highest priority - critical issue)
     if let Some(info) = version_info
         && info.is_version_yanked(dep_version)
@@ -206,7 +286,7 @@ fn create_hint_label_and_tooltip(
 
         return Some(match status {
             VersionStatus::UpdateAvailable(latest) => {
-                let label = format!("{yanked_label} -> {latest}");
+                let label = format!("{yanked_label} {}", update_label(latest));
                 let tooltip = format!(
                     "{yanked_tooltip}\n\n---\n**Update available:** {dep_version} -> {latest}",
                 );
@@ -227,7 +307,7 @@ fn create_hint_label_and_tooltip(
         // Combine with update info if available
         return Some(match status {
             VersionStatus::UpdateAvailable(latest) => {
-                let label = format!("{dep_label} -> {latest}");
+                let label = format!("{dep_label} {}", update_label(latest));
                 let tooltip = format!(
                     "{dep_tooltip}\n\n---\n**Update available:** {dep_version} -> {latest}",
                 );
@@ -252,7 +332,7 @@ fn create_hint_label_and_tooltip(
         // Combine with update info if available
         return Some(match status {
             VersionStatus::UpdateAvailable(latest) => {
-                let label = format!("{vuln_label} -> {latest}");
+                let label = format!("{vuln_label} {}", update_label(latest));
                 let tooltip = format!(
                     "{vuln_tooltip}\n\n---\n**Update available:** {dep_version} -> {latest}",
                 );
@@ -264,10 +344,10 @@ fn create_hint_label_and_tooltip(
 
     // No vulnerabilities - show version status
     match status {
-        VersionStatus::UpToDate if !show_up_to_date => None,
+        VersionStatus::UpToDate if !config.show_up_to_date => None,
         VersionStatus::UpToDate => Some(("✓".to_string(), Some("Up to date".to_string()))),
         VersionStatus::UpdateAvailable(latest) => {
-            let label = format!("-> {latest}");
+            let label = update_label(latest);
             let tooltip = format!("Update available: {dep_version} -> {latest}");
             Some((label, Some(tooltip)))
         }
@@ -1065,6 +1145,81 @@ mod tests {
             InlayHintLabel::String(s) => assert!(s.contains("✓")),
             _ => panic!("Expected string label"),
         }
+    }
+
+    #[test]
+    fn breakdown_selects_stable_targets_in_semver_order() {
+        let versions = [
+            "4.1.0",
+            "1.2.10",
+            "3.1.0",
+            "2.9.9",
+            "2.10.0",
+            "1.2.3",
+            "1.12.0",
+            "1.2.9",
+            "1.9.0",
+            "1.2.11-rc.1",
+            "1.13.0-beta.1",
+            "invalid",
+            "2.0.0",
+        ]
+        .map(String::from);
+        assert_eq!(
+            npm_version_breakdown("^1.2.3", "4.1.0", &versions).as_deref(),
+            Some("↑ latest 4.1.0 | ↑ major 2.10.0 | ↑ minor 1.12.0 | ↑ patch 1.2.10")
+        );
+    }
+
+    #[test]
+    fn breakdown_skips_duplicate_targets_and_releases_above_latest() {
+        let versions = ["0.1.2", "0.1.3", "0.2.0", "2.0.0", "3.0.0"].map(String::from);
+        for (latest, expected) in [
+            ("2.0.0", "↑ latest 2.0.0 | ↑ minor 0.2.0 | ↑ patch 0.1.3"),
+            ("0.2.0", "↑ latest 0.2.0 | ↑ patch 0.1.3"),
+            ("0.1.3", "↑ latest 0.1.3"),
+        ] {
+            assert_eq!(
+                npm_version_breakdown("~0.1.2", latest, &versions).as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(npm_version_breakdown("next", "1.0.0", &versions).is_none());
+        assert!(npm_version_breakdown("0.1.2", "1.0.0-rc.1", &versions).is_none());
+    }
+
+    #[test]
+    fn breakdown_is_opt_in_for_npm_and_preserves_warnings() {
+        let dep = make_test_dep_with_resolved("pkg", "^1.0.0", "1.2.0");
+        let info = VersionInfo {
+            versions: vec!["1.2.1".into(), "1.0.7".into(), "2.0.0".into()],
+            deprecated: true,
+            ..make_version_info("2.0.0")
+        };
+        let label = |file_type, config: &InlayHintsConfig| {
+            let hint = create_configured_inlay_hint(
+                &dep,
+                Some(&info),
+                file_type,
+                DeprecatedFilter::default(),
+                config,
+            )
+            .unwrap();
+            let InlayHintLabel::String(text) = hint.label else {
+                panic!("expected text")
+            };
+            text
+        };
+        let enabled = serde_json::from_str(r#"{"show_version_breakdown": true}"#).unwrap();
+        assert_eq!(
+            label(FileType::Npm, &enabled),
+            " ⚠ Deprecated ↑ latest 2.0.0 | ↑ patch 1.2.1"
+        );
+        assert_eq!(label(FileType::Cargo, &enabled), " ⚠ Deprecated -> 2.0.0");
+        assert_eq!(
+            label(FileType::Npm, &Default::default()),
+            " ⚠ Deprecated -> 2.0.0"
+        );
     }
 
     #[test]

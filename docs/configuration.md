@@ -64,6 +64,7 @@ Configure Depsy in your Zed `settings.json`:
 |--------|------|---------|-------------|
 | `inlay_hints.enabled` | boolean | `true` | Enable/disable inlay hints |
 | `inlay_hints.show_up_to_date` | boolean | `true` | Show hints for up-to-date packages |
+| `inlay_hints.show_version_breakdown` | boolean | `false` | Show distinct major, minor and patch targets alongside latest for npm |
 
 **Example:**
 ```json

@@ -38,7 +38,8 @@ Configure Depsy in your Zed `settings.json`:
           "show_up_to_date": true
         },
         "diagnostics": {
-          "enabled": true
+          "enabled": true,
+          "inline": "full"
         },
         "cache": {
           "ttl_secs": 3600
@@ -85,7 +86,18 @@ Configure Depsy in your Zed `settings.json`:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `diagnostics.enabled` | boolean | `true` | Enable/disable diagnostics for outdated dependencies |
+| `diagnostics.enabled` | boolean | `true` | Enable or disable dependency diagnostics |
+| `diagnostics.inline` | string | `"full"` | Display of vulnerability, deprecation and yanked version warnings in Zed |
+
+Set `lsp.depsy.initialization_options.diagnostics.inline` in Zed. This does not change scanning, version updates, hover, or the severity of project diagnostics.
+
+- `full` keeps the standard messages.
+- `compact` displays a combined count of direct and transitive findings or a short status such as `⚠ Deprecated`. The details follow on subsequent lines in project diagnostics.
+- `off` hides the inline warning text. Zed trims messages before rendering their first line, so Depsy uses a zero-width space on that line. A small background mark may remain.
+
+Zed shows the first line of each diagnostic inline when `diagnostics.inline.enabled` is enabled in the editor. Its severity filter still applies. In `compact` mode, Depsy omits repeated warning markers from version hints when it publishes the corresponding diagnostics. In `off` mode, version hints remain visible without warning markers.
+
+Version update and local dependency diagnostics are unchanged. Depsy requests one space on each side of its version hints in all three modes.
 
 **Example:**
 ```json
@@ -94,7 +106,8 @@ Configure Depsy in your Zed `settings.json`:
     "depsy": {
       "initialization_options": {
         "diagnostics": {
-          "enabled": true
+          "enabled": true,
+          "inline": "compact"
         }
       }
     }

@@ -145,7 +145,7 @@ pub fn create_inlay_hint(
         text_edits: None,
         tooltip: tooltip.map(tower_lsp::lsp_types::InlayHintTooltip::String),
         padding_left: Some(true),
-        padding_right: None,
+        padding_right: Some(true),
         data: None,
     })
 }
@@ -1061,8 +1061,9 @@ mod tests {
         );
 
         assert_eq!(hint.position.line, 5);
+        assert_eq!(hint.padding_right, Some(true));
         match hint.label {
-            InlayHintLabel::String(s) => assert!(s.contains("✓")),
+            InlayHintLabel::String(s) => assert_eq!(s, " ✓"),
             _ => panic!("Expected string label"),
         }
     }

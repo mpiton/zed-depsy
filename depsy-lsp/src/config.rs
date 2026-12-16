@@ -66,17 +66,33 @@ impl Default for InlayHintsConfig {
     }
 }
 
+/// How dependency warnings appear at the end of a line in Zed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InlineMode {
+    Compact,
+    Off,
+    #[default]
+    #[serde(other)]
+    Full,
+}
+
 /// Diagnostics configuration
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DiagnosticsConfig {
     /// Enable diagnostics
     pub enabled: bool,
+    /// Presentation of dependency warnings in the editor.
+    pub inline: InlineMode,
 }
 
 impl Default for DiagnosticsConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            inline: InlineMode::Full,
+        }
     }
 }
 
@@ -527,6 +543,27 @@ mod tests {
         // Other fields should use defaults
         assert!(config.inlay_hints.show_up_to_date);
         assert!(config.diagnostics.enabled);
+    }
+
+    #[test]
+    fn inline_mode_does_not_change_scanning_or_other_options() {
+        assert_eq!(Config::default().diagnostics.inline, InlineMode::Full);
+        for (value, expected) in [
+            ("compact", InlineMode::Compact),
+            ("off", InlineMode::Off),
+            ("full", InlineMode::Full),
+            ("unknown", InlineMode::Full),
+        ] {
+            let config = Config::from_init_options(Some(json!({
+                "diagnostics": { "inline": value },
+                "security": { "min_severity": "medium" },
+                "inlay_hints": { "show_up_to_date": false }
+            })));
+            assert_eq!(config.diagnostics.inline, expected);
+            assert!(config.security.enabled && config.security.show_diagnostics);
+            assert_eq!(config.security.min_severity, "medium");
+            assert!(!config.inlay_hints.show_up_to_date);
+        }
     }
 
     #[test]

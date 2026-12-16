@@ -52,7 +52,7 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::cache::{HybridCache, ReadCache};
 use crate::config::{
-    Config, DEFAULT_MAVEN_REGISTRY_URL, DEFAULT_NPM_REGISTRY_URL, DeprecatedConfig,
+    Config, DEFAULT_MAVEN_REGISTRY_URL, DEFAULT_NPM_REGISTRY_URL, DeprecatedConfig, InlineMode,
     RegistriesConfig, is_package_ignored,
 };
 use crate::document::DocumentState;
@@ -590,7 +590,7 @@ impl ProcessingContext {
         }) else {
             return;
         };
-        let (diagnostics_enabled, severity_filter, deprecated) = self
+        let (diagnostics_enabled, severity_filter, deprecated, inline_mode) = self
             .config
             .read()
             .map(|c| {
@@ -600,9 +600,10 @@ impl ProcessingContext {
                         .show_diagnostics
                         .then(|| c.security.min_severity_level()),
                     c.deprecated.clone(),
+                    c.diagnostics.inline,
                 )
             })
-            .unwrap_or((true, None, DeprecatedConfig::default()));
+            .unwrap_or((true, None, DeprecatedConfig::default(), InlineMode::Full));
         let ignored_packages = ignored_packages(&self.config);
         if !diagnostics_enabled {
             return;
@@ -630,6 +631,7 @@ impl ProcessingContext {
                 transitive: &transitive,
             },
             PackageFilters {
+                inline_mode,
                 ignored: &ignored_packages,
                 deprecated: deprecated.diagnostics(),
             },
@@ -1960,14 +1962,26 @@ impl LanguageServer for DepsyBackend {
         // Read config values and drop the guard immediately so it doesn't cross await points.
         // A poisoned lock still holds the configuration, so the hints and the ignore list
         // stay as configured.
-        let (show_up_to_date, deprecated) = {
+        let (show_up_to_date, deprecated, show_vulnerabilities, show_yanked) = {
             let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
             if !config.inlay_hints.enabled {
                 return Ok(Some(vec![]));
             }
+            // In compact mode the diagnostic carries the warning instead of
+            // repeating it in the version hint. Keep hints as a fallback when
+            // diagnostics for that kind of warning are disabled.
+            let show_marker = |published| match config.diagnostics.inline {
+                InlineMode::Full => true,
+                InlineMode::Compact => !(config.diagnostics.enabled && published),
+                InlineMode::Off => false,
+            };
+            let mut deprecated = config.deprecated.clone();
+            deprecated.show_in_hints &= show_marker(deprecated.show_diagnostics);
             (
                 config.inlay_hints.show_up_to_date,
-                config.deprecated.clone(),
+                deprecated,
+                config.security.show_in_hints && show_marker(config.security.show_diagnostics),
+                show_marker(true),
             )
         };
         let ignored_packages = ignored_packages(&self.config);
@@ -2030,7 +2044,17 @@ impl LanguageServer for DepsyBackend {
         let hints: Vec<InlayHint> = visible_deps
             .into_iter()
             .zip(version_infos)
-            .filter_map(|(dep, version_info)| {
+            .filter_map(|(dep, mut version_info)| {
+                // Only change the owned hint data. Hover and diagnostics read the
+                // original advisories and yanked versions from the cache.
+                if let Some(info) = &mut version_info {
+                    if !show_yanked {
+                        info.yanked_versions.clear();
+                    }
+                    if !show_vulnerabilities {
+                        info.vulnerabilities.clear();
+                    }
+                }
                 create_inlay_hint(
                     &dep,
                     version_info.as_ref(),
@@ -3660,6 +3684,72 @@ mod tests {
             url: None,
             unmaintained: false,
         }
+    }
+
+    #[tokio::test]
+    async fn inline_modes_keep_updates_and_hover_without_duplicate_warning_markers() {
+        use crate::vulnerabilities::osv::QueryResult;
+
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        let dep = make_dep("example", "1.0.0", None);
+        backend
+            .version_cache
+            .insert(
+                FileType::Npm.cache_key("example"),
+                VersionInfo {
+                    latest: Some("2.0.0".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        backend.vuln_cache.insert(
+            VulnCacheKey::for_dependency(FileType::Npm.to_ecosystem(), &dep),
+            QueryResult {
+                vulnerabilities: vec![advisory("CVE-1")],
+                deprecated: false,
+            },
+        );
+        let uri = Url::parse("file:///hints/package.json").unwrap();
+        backend.documents.insert(
+            uri.clone(),
+            DocumentState {
+                dependencies: vec![dep.clone()],
+                file_type: FileType::Npm,
+                lockfile_graph: None,
+                transitive_vulns_by_direct: Default::default(),
+            },
+        );
+
+        for (mode, enabled, expected) in [
+            (InlineMode::Full, true, " ⚠ 1 vuln -> 2.0.0"),
+            (InlineMode::Compact, true, " -> 2.0.0"),
+            (InlineMode::Compact, false, " ⚠ 1 vuln -> 2.0.0"),
+            (InlineMode::Off, true, " -> 2.0.0"),
+        ] {
+            {
+                let mut config = backend.config.write().unwrap();
+                config.diagnostics.inline = mode;
+                config.diagnostics.enabled = enabled;
+            }
+            let hints = backend
+                .inlay_hint(InlayHintParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    range: Range::new(Position::new(0, 0), Position::new(1, 0)),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hints.len(), 1);
+            let InlayHintLabel::String(label) = &hints[0].label else {
+                panic!("expected a version hint");
+            };
+            assert_eq!(label, expected);
+            assert_eq!(hints[0].padding_right, Some(true));
+        }
+        let hover = hover_markdown(backend, dep, Vec::new()).await;
+        assert!(hover.contains("CVE-1"), "{hover}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

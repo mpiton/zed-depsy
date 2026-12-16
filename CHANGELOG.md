@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Choose `full` (default), `compact` or `off` for `diagnostics.inline` in Depsy's
+  initialization options. Keep dependency warnings available on hover and in
+  Project Diagnostics while shortening or hiding their inline text.
+
+### Changed
+
+- Version hints now request right padding to separate them from trailing punctuation.
+
 ## [2.2.1] - 2026-11-29
 
 ### Changed

@@ -24,7 +24,7 @@ use core::fmt;
 use tower_lsp::lsp_types::*;
 
 use crate::cache::ReadCache;
-use crate::config::DeprecatedFilter;
+use crate::config::{DeprecatedFilter, InlineMode};
 use crate::file_types::FileType;
 use crate::parsers::Dependency;
 use crate::providers::inlay_hints::{VersionStatus, compare_versions};
@@ -47,6 +47,8 @@ pub struct VulnSources<'a> {
 /// Per-package rules from the user configuration.
 #[derive(Clone, Copy, Default)]
 pub struct PackageFilters<'a> {
+    /// First-line presentation for dependency warnings.
+    pub inline_mode: InlineMode,
     /// Package names (wildcards supported) that should be skipped.
     pub ignored: &'a [String],
     /// Packages whose deprecation is not reported.
@@ -70,7 +72,7 @@ pub struct PackageFilters<'a> {
 /// - `file_type` — selects the OSV ecosystem used to look up `vulns.osv_results`,
 ///   and formats registry names in yanked-version messages.
 /// - `vulns` — direct and transitive vulnerability data, see [`VulnSources`].
-/// - `filters` — ignored packages and accepted deprecations, see [`PackageFilters`].
+/// - `filters` — ignored packages, accepted deprecations and warning display, see [`PackageFilters`].
 ///
 /// # Returns
 ///
@@ -103,7 +105,7 @@ pub async fn create_diagnostics(
             diagnostics.push(if transitive.is_empty() {
                 create_local_dependency_diagnostic(dep)
             } else {
-                create_vulnerability_summary_diagnostic(dep, &[], &transitive)
+                create_vulnerability_summary_diagnostic(dep, &[], &transitive, filters.inline_mode)
             });
             continue;
         }
@@ -141,7 +143,12 @@ pub async fn create_diagnostics(
                     dep.name,
                     dep.version
                 );
-                diagnostics.push(create_yanked_diagnostic(dep, &version_info, file_type));
+                diagnostics.push(create_yanked_diagnostic(
+                    dep,
+                    &version_info,
+                    file_type,
+                    filters.inline_mode,
+                ));
             } else if version_info.deprecated {
                 // Add deprecation diagnostic
                 tracing::debug!(
@@ -149,7 +156,12 @@ pub async fn create_diagnostics(
                     dep.name,
                     dep.version
                 );
-                diagnostics.push(create_deprecation_diagnostic(dep, package, &version_info));
+                diagnostics.push(create_deprecation_diagnostic(
+                    dep,
+                    package,
+                    &version_info,
+                    filters.inline_mode,
+                ));
             } else {
                 // Add vulnerability diagnostic (summary) only if not deprecated or yanked.
                 // Per-document transitive vulns are sourced from vulns.transitive to avoid
@@ -173,6 +185,7 @@ pub async fn create_diagnostics(
                         dep,
                         &filtered_vulns,
                         &filtered_transitive,
+                        filters.inline_mode,
                     ));
                 }
             }
@@ -278,11 +291,24 @@ fn create_local_dependency_diagnostic(dep: &Dependency) -> Diagnostic {
     }
 }
 
+// Zed trims each message before showing the first line inline. Preserve a
+// visually blank first line without changing the severity or dropping details.
+const HIDDEN_LINE: &str = "\u{200b}\n";
+
+fn warning_message(mode: InlineMode, summary: &str, details: String) -> String {
+    match mode {
+        InlineMode::Full => details,
+        InlineMode::Compact => format!("{summary}\n{details}"),
+        InlineMode::Off => format!("{HIDDEN_LINE}{details}"),
+    }
+}
+
 /// Create a diagnostic for a deprecated package
 fn create_deprecation_diagnostic(
     dep: &Dependency,
     package: &str,
     version_info: &VersionInfo,
+    inline: InlineMode,
 ) -> Diagnostic {
     let mut message =
         format!("The package '{package}' is deprecated. Consider migrating to an alternative.");
@@ -333,7 +359,7 @@ fn create_deprecation_diagnostic(
         severity: Some(DiagnosticSeverity::WARNING),
         code: Some(NumberOrString::String("deprecated-package".to_string())),
         source: Some("depsy".to_string()),
-        message,
+        message: warning_message(inline, "⚠ Deprecated", message),
         related_information: if related_info.is_empty() {
             None
         } else {
@@ -350,6 +376,7 @@ fn create_yanked_diagnostic(
     dep: &Dependency,
     version_info: &VersionInfo,
     file_type: FileType,
+    inline: InlineMode,
 ) -> Diagnostic {
     let dep_name = &*dep.name;
     let dep_version = dep.effective_version();
@@ -437,7 +464,7 @@ fn create_yanked_diagnostic(
         severity: Some(DiagnosticSeverity::WARNING),
         code: Some(NumberOrString::String("yanked-version".to_string())),
         source: Some("depsy".to_string()),
-        message,
+        message: warning_message(inline, "⊘ Yanked", message),
         related_information: if related_info.is_empty() {
             None
         } else {
@@ -503,6 +530,7 @@ fn create_vulnerability_summary_diagnostic(
     dep: &Dependency,
     vulns: &[&Vulnerability],
     transitive_vulns: &[&TransitiveVuln],
+    inline: InlineMode,
 ) -> Diagnostic {
     let count = vulns.len();
 
@@ -537,24 +565,45 @@ fn create_vulnerability_summary_diagnostic(
         VulnerabilitySeverity::Low => DiagnosticSeverity::HINT,
     };
 
-    // Build summary message: direct only, transitive only, or both
-    let message = if vulns.is_empty() {
-        // Transitive-only case
-        build_transitive_summary_message(transitive_vulns)
-    } else {
-        let vuln_word = if count == 1 { "vuln" } else { "vulns" };
-        let vuln_ids: Vec<_> = vulns.iter().map(|v| v.id.as_str()).collect();
-        let mut msg = format!("⚠ {count} {vuln_word}: {}", vuln_ids.join(", "));
-        if !transitive_vulns.is_empty() {
-            let tv_msg = build_transitive_summary_message(transitive_vulns);
-            msg.push_str(" — ");
-            msg.push_str(&tv_msg);
-        }
-        msg
-    };
-
-    // The diagnostic code uses the total count (direct + transitive vuln entries)
     let total_count = count + transitive_vulns.len();
+    let message = match inline {
+        InlineMode::Full => {
+            if vulns.is_empty() {
+                // Transitive-only case
+                build_transitive_summary_message(transitive_vulns)
+            } else {
+                let vuln_word = if count == 1 { "vuln" } else { "vulns" };
+                let vuln_ids: Vec<_> = vulns.iter().map(|v| v.id.as_str()).collect();
+                let mut msg = format!("⚠ {count} {vuln_word}: {}", vuln_ids.join(", "));
+                if !transitive_vulns.is_empty() {
+                    let tv_msg = build_transitive_summary_message(transitive_vulns);
+                    msg.push_str(" — ");
+                    msg.push_str(&tv_msg);
+                }
+                msg
+            }
+        }
+        InlineMode::Compact | InlineMode::Off => {
+            let prefix = if inline == InlineMode::Off {
+                HIDDEN_LINE
+            } else {
+                ""
+            };
+            let noun = if total_count == 1 { "vuln" } else { "vulns" };
+            let mut message = format!("{prefix}⚠ {total_count} {noun}");
+            for vuln in vulns {
+                message.push_str("\nDirect: ");
+                message.push_str(&vuln.id);
+            }
+            for t in transitive_vulns {
+                message.push_str(&format!(
+                    "\nTransitive: {}@{} ({})",
+                    t.package_name, t.package_version, t.vulnerability.id
+                ));
+            }
+            message
+        }
+    };
 
     // Collect related information for direct vulnerabilities
     let related_info: Vec<_> = vulns
@@ -927,6 +976,36 @@ mod tests {
             &VulnerabilitySeverity::Medium,
             &VulnerabilitySeverity::Medium
         ));
+    }
+
+    #[test]
+    fn inline_status_changes_only_the_first_line_of_package_warnings() {
+        let dep = create_test_dependency("example", "1.0.0", 5);
+        let info = VersionInfo {
+            latest: Some("2.0.0".into()),
+            ..Default::default()
+        };
+        let warnings = |mode| {
+            [
+                create_deprecation_diagnostic(&dep, &dep.name, &info, mode),
+                create_yanked_diagnostic(&dep, &info, FileType::Cargo, mode),
+            ]
+        };
+        for (mode, labels) in [
+            (InlineMode::Compact, ["⚠ Deprecated", "⊘ Yanked"]),
+            (InlineMode::Off, ["\u{200b}", "\u{200b}"]),
+        ] {
+            for ((mut actual, full), label) in warnings(mode)
+                .into_iter()
+                .zip(warnings(InlineMode::Full))
+                .zip(labels)
+            {
+                let (first, rest) = actual.message.trim().split_once('\n').unwrap();
+                assert_eq!(first, label);
+                actual.message = rest.to_owned();
+                assert_eq!(actual, full);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1489,7 +1568,8 @@ mod tests {
             .collect();
 
         assert_eq!(vuln_diags.len(), 1);
-        assert!(vuln_diags[0].message.contains("2 vulns"));
+        assert!(vuln_diags[0].message.starts_with("⚠ 2 vulns: "));
+        assert!(vuln_diags[0].message.contains("CVE-2024-5678"));
         assert_eq!(vuln_diags[0].severity, Some(DiagnosticSeverity::ERROR));
         assert!(vuln_diags[0].related_information.is_some());
     }
@@ -1662,6 +1742,48 @@ mod tests {
         assert!(msg.contains("scheduler@1.2.3"));
         assert!(msg.contains("CVE-1"));
         assert!(msg.contains("1 transitive"));
+    }
+
+    #[test]
+    fn inline_modes_preserve_direct_and_transitive_findings() {
+        let dep = create_test_dependency("example", "1.0.0", 1);
+        let direct = Vulnerability {
+            id: "DIRECT-1".into(),
+            ..high_vulnerability()
+        };
+        let transitive = TransitiveVuln {
+            package_name: "scheduler".into(),
+            package_version: "1.2.3".into(),
+            vulnerability: Vulnerability {
+                id: "CVE-1".into(),
+                ..high_vulnerability()
+            },
+        };
+        let refs = [&transitive];
+        let mixed =
+            create_vulnerability_summary_diagnostic(&dep, &[&direct], &refs, InlineMode::Compact);
+        assert_eq!(
+            mixed.message,
+            "⚠ 2 vulns\nDirect: DIRECT-1\nTransitive: scheduler@1.2.3 (CVE-1)"
+        );
+        let indirect =
+            create_vulnerability_summary_diagnostic(&dep, &[], &refs, InlineMode::Compact);
+        assert_eq!(indirect.message.lines().next(), Some("⚠ 1 vuln"));
+        let full =
+            create_vulnerability_summary_diagnostic(&dep, &[&direct], &refs, InlineMode::Full);
+        assert!(
+            full.message
+                .starts_with("⚠ 1 vuln: DIRECT-1 — 1 transitive")
+        );
+        assert_eq!(full.severity, mixed.severity);
+        assert_eq!(full.code, mixed.code);
+        let mut off =
+            create_vulnerability_summary_diagnostic(&dep, &[&direct], &refs, InlineMode::Off);
+        let (first, details) = off.message.trim().split_once('\n').unwrap();
+        assert_eq!(first, "\u{200b}");
+        assert_eq!(details, mixed.message);
+        off.message = details.to_owned();
+        assert_eq!(off, mixed);
     }
 
     #[test]
@@ -2205,6 +2327,7 @@ mod tests {
             PackageFilters {
                 ignored: &[],
                 deprecated: deprecated.diagnostics(),
+                ..Default::default()
             },
         )
         .await
@@ -2305,6 +2428,7 @@ mod tests {
                 PackageFilters {
                     ignored: &[],
                     deprecated: deprecated.diagnostics(),
+                    ..Default::default()
                 },
             )
             .await;
@@ -2345,6 +2469,7 @@ mod tests {
             PackageFilters {
                 ignored: &[],
                 deprecated: deprecated.diagnostics(),
+                ..Default::default()
             },
         )
         .await;
@@ -2424,6 +2549,7 @@ mod tests {
             PackageFilters {
                 ignored: &[],
                 deprecated: deprecated.diagnostics(),
+                ..Default::default()
             },
         )
         .await;

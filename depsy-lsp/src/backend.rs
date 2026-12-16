@@ -1597,8 +1597,27 @@ fn write_transitive_vulns(
 impl LanguageServer for DepsyBackend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         // Parse configuration from initialization options
-        let config = Config::from_init_options(params.initialization_options);
+        let explicit_url = params
+            .initialization_options
+            .as_ref()
+            .and_then(|opts| opts.pointer("/registries/npm/url"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|url| !url.trim().is_empty());
+        let mut config = Config::from_init_options(params.initialization_options);
         tracing::info!("Configuration: {config:?}");
+        // Only use a local workspace root. Never search ancestor directories.
+        #[allow(deprecated)]
+        let root = params.root_uri.as_ref().or_else(|| {
+            params
+                .workspace_folders
+                .as_ref()?
+                .first()
+                .map(|folder| &folder.uri)
+        });
+        if let Some(root) = root.and_then(|uri| uri.to_file_path().ok()) {
+            crate::auth::npmrc::apply_project(&root, &mut config.registries.npm, explicit_url)
+                .await;
+        }
 
         // Register token providers from npm scoped registry config
         for (scope, scoped_config) in &config.registries.npm.scoped {
@@ -1637,10 +1656,7 @@ impl LanguageServer for DepsyBackend {
             );
             let mut registry = self.npm_registry.write().await;
             *registry = new_npm_registry;
-            tracing::info!(
-                "npm registry configured with base URL: {}",
-                config.registries.npm.url
-            );
+            tracing::info!("npm registry configured");
         }
 
         // Reconfigure Maven Central registry with custom base URL if provided
@@ -3159,6 +3175,65 @@ mod tests {
         .await
         .expect("the slow package was never requested from the mock registry");
         pass
+    }
+
+    #[tokio::test]
+    async fn initialize_applies_project_npmrc_to_client_and_cache_keys() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "registry=https://project.example/npm/\n@tools:registry=https://tools.example/\n@broken:registry=\n",
+        ).unwrap();
+        let folder = WorkspaceFolder {
+            uri: Url::from_directory_path(root.path()).unwrap(),
+            name: "project".into(),
+        };
+        for explicit in [false, true] {
+            let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+            let backend = service.inner();
+            let mut options = serde_json::json!({
+                "advisory_cache": { "enabled": false },
+                "security": { "enabled": false }
+            });
+            if explicit {
+                // Even an explicit choice of npmjs.org overrides the project default.
+                options["registries"] =
+                    serde_json::json!({"npm":{"url": DEFAULT_NPM_REGISTRY_URL}});
+            }
+            backend
+                .initialize(InitializeParams {
+                    workspace_folders: Some(vec![folder.clone()]),
+                    initialization_options: Some(options),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let registries = configured_registries(&backend.config);
+            let default = if explicit {
+                DEFAULT_NPM_REGISTRY_URL
+            } else {
+                "https://project.example/npm"
+            };
+            assert_eq!(registries.npm.url_for("demo"), default);
+            assert_eq!(
+                registries.npm.url_for("@tools/demo"),
+                "https://tools.example"
+            );
+            assert_eq!(
+                cache_key_for(&registries, FileType::Npm, "demo", None)
+                    == FileType::Npm.cache_key("demo"),
+                explicit
+            );
+            let err = backend
+                .npm_registry
+                .read()
+                .await
+                .get_version_info("@broken/demo")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(".npmrc"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

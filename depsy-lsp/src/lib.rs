@@ -16,7 +16,7 @@
 //! - [`crate::registries`]: HTTP clients for package registries.
 //! - [`crate::vulnerabilities`]: OSV vulnerability checks plus caching.
 //! - [`crate::cache`]: Hybrid memory+SQLite version cache and advisory cache.
-//! - [`crate::auth`]: Registry credential resolution (cargo credentials, .npmrc tokens).
+//! - [`crate::auth`]: Registry credentials and project `.npmrc` registry URLs.
 //! - [`crate::config`]: User-facing settings deserialized from LSP `initialize`.
 //! - [`crate::reports`]: JSON and Markdown vulnerability report generation.
 //! - [`crate::document`]: Per-document parsed state shared across providers.

@@ -255,6 +255,21 @@ Configure custom registries for private packages. See [Private Registries]({% li
 {: .note }
 Dependencies using an alternative registry must specify it in `Cargo.toml`: `my-crate = { version = "0.1.0", registry = "my-registry" }`. Dependencies without a `registry` field are fetched from crates.io. Authentication falls back to `~/.cargo/credentials.toml` if not configured in LSP settings.
 
+#### Project npm registries
+
+At startup the language server reads registry URLs from `.npmrc` in the workspace root. A project can use a default registry and a separate one for a scope.
+
+```ini
+registry = https://packages.example.org/npm/
+@tools:registry = https://packages.example.org/tools/
+```
+
+Here `@tools/cli` uses the second registry and `react` uses the first. An explicit `registries.npm.url` overrides the project default. A `registries.npm.scoped` entry overrides just that scope, including its authentication settings. Other scopes still use their project mappings. If no default is specified, Depsy uses npmjs.org.
+
+Use a regular UTF-8 file of at most 1 MiB and literal HTTPS URLs. Depsy skips lookups for an invalid registry mapping to avoid falling back to another registry. If the file exists but cannot be read, only explicitly configured registries remain available.
+
+Depsy ignores authentication entries and does not expand environment variables or search parent, nested or user-level configuration files. Configure tokens through LSP settings. Restart the language server after editing `.npmrc`. Registry selection does not change OSV queries.
+
 #### npm Scoped Registries
 
 | Option | Type | Description |
@@ -418,7 +433,7 @@ any of them; they exist for advanced configuration and tests.
 | `RUST_LOG` | `tracing-subscriber` | Log filter (e.g. `debug`, `depsy_lsp=trace`). |
 | `OSV_ENDPOINT` | `depsy-lsp scan` | Override the OSV.dev base URL for vulnerability queries. Honored only by the `scan` subcommand (see `depsy-lsp/src/main.rs::run_scan`); `profile-parse`, `profile-registry`, and `profile-full` construct `OsvClient::default()` directly and ignore this variable. Used by the integration test harness to point at a local mock server; can also be set to a private OSV-compatible mirror. |
 | `CARGO_HOME` | Cargo registry auth resolver | Standard Cargo variable. When set, the LSP reads `${CARGO_HOME}/credentials.toml` instead of `~/.cargo/credentials.toml` to discover alternative registry tokens. |
-| `<TOKEN_VAR>` (e.g. `GITHUB_TOKEN`, `COMPANY_NPM_TOKEN`) | `EnvTokenProvider` in `src/auth/mod.rs` | Read at LSP startup for every registry whose settings declare `"auth": { "type": "env", "variable": "<NAME>" }` (Cargo alternative registries and npm scoped registries — see the configuration examples above). The variable name is whatever the JSON references; there are no hardcoded names. Note: `.npmrc` `${VAR}` expansion is **not** currently wired into the runtime auth path (`src/auth/npmrc.rs` is test-only, gated on `#[cfg(test)]`) — tokens must come from LSP settings. |
+| `<TOKEN_VAR>` (e.g. `GITHUB_TOKEN`, `COMPANY_NPM_TOKEN`) | `EnvTokenProvider` in `src/auth/mod.rs` | Read at LSP startup for every registry whose settings declare `"auth": { "type": "env", "variable": "<NAME>" }` (Cargo alternative registries and npm scoped registries — see the configuration examples above). The variable name is whatever the JSON references; there are no hardcoded names. Depsy reads registry URLs from the project `.npmrc`. Token parsing and `${VAR}` expansion in that file remain test-only. |
 
 #### Example — pointing `scan` at a mock OSV server
 

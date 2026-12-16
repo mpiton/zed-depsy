@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The language server reads default and scoped npm registry URLs from the
+  workspace root `.npmrc` at startup. Explicit registry settings take
+  precedence. Authentication still uses the configured environment variables.
+
 ## [2.2.1] - 2026-11-29
 
 ### Changed

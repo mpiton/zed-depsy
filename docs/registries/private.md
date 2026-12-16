@@ -129,7 +129,7 @@ A Cargo registry declared with an empty `index_url` is ignored, with a warning i
 
 ## npm Configuration
 
-npm has full support for custom registries, including scoped package routing.
+If the workspace already specifies HTTPS registries in its root `.npmrc`, Depsy reads `registry` and `@scope:registry` at startup. See [Project npm registries]({% link configuration.md %}#project-npm-registries) for precedence and file requirements. Use the settings below to override individual mappings or configure authentication.
 
 ### Single Registry (All Packages)
 

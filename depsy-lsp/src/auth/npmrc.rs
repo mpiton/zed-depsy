@@ -1,11 +1,127 @@
-//! Parser for `.npmrc` configuration files.
-//!
-//! Parses npm configuration to extract authentication tokens and registry URLs.
-//! Supports environment variable substitution (`${VAR}` syntax).
-//!
-//! Note: This module provides parsing utilities for .npmrc files.
-//! The parsing logic is tested; file I/O integration will be added when
-//! this is wired into the main auth flow.
+//! Read registry locations from the workspace .npmrc at LSP startup.
+//! Authentication and environment expansion are deliberately separate.
+
+use std::io;
+use std::path::Path;
+
+use hashbrown::HashMap;
+use tokio::io::AsyncReadExt;
+use url::Url;
+
+use crate::config::{NpmRegistryConfig, NpmScopedConfig};
+
+const MAX_NPMRC_BYTES: u64 = 1024 * 1024;
+
+/// Keep a broken private mapping distinct from an absent one. An empty URL
+/// would cause NpmRegistry to fall back to the default (possibly public) host.
+pub(crate) const BLOCKED: &str = "disabled:invalid-npmrc";
+
+fn registry_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    let value = ['"', '\'']
+        .iter()
+        .find_map(|&quote| value.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(value);
+    if value.contains(['$', '\\']) || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    // URL parsers can otherwise turn a missing authority into a host.
+    let (_, authority) = value.split_once("://")?;
+    if authority.starts_with('/') {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn parse_registries(text: &str) -> (Option<String>, HashMap<String, NpmScopedConfig>) {
+    let mut default = None;
+    let mut scoped = HashMap::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.starts_with(['#', ';']) {
+            continue;
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let key = key.trim();
+        let scope = if key.eq_ignore_ascii_case("registry") {
+            None
+        } else if let Some((name, option)) = key.strip_prefix('@').and_then(|k| k.split_once(':'))
+            && option.trim().eq_ignore_ascii_case("registry")
+            && !name.trim().is_empty()
+        {
+            Some(name.trim())
+        } else {
+            continue;
+        };
+        let value = value.split_once(['#', ';']).map_or(value, |(url, _)| url);
+        let url = registry_url(value).unwrap_or_else(|| {
+            tracing::warn!("Unsupported .npmrc registry. Skipping lookups for this mapping");
+            BLOCKED.to_owned()
+        });
+        if let Some(scope) = scope {
+            scoped.insert(scope.to_owned(), NpmScopedConfig { url, auth: None });
+        } else {
+            default = Some(url);
+        }
+    }
+    (default, scoped)
+}
+
+async fn read_project_file(path: &Path) -> io::Result<String> {
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    if !meta.is_file() || meta.len() > MAX_NPMRC_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Bound the read even if the file grows after the metadata check.
+    let mut text = String::new();
+    let file = tokio::fs::File::open(path).await?;
+    let size = file
+        .take(MAX_NPMRC_BYTES + 1)
+        .read_to_string(&mut text)
+        .await?;
+    if size as u64 > MAX_NPMRC_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(text)
+}
+
+/// Apply workspace registry URLs before constructing the npm client and cache keys.
+/// Explicit LSP settings win independently for the default and each scope.
+pub(crate) async fn apply_project(root: &Path, config: &mut NpmRegistryConfig, explicit_url: bool) {
+    let content = match read_project_file(&root.join(".npmrc")).await {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            tracing::warn!(
+                "Cannot read project .npmrc as a regular UTF-8 file of at most 1 MiB. Skipping automatic npm lookups"
+            );
+            if !explicit_url {
+                config.url = BLOCKED.to_owned();
+            }
+            return;
+        }
+    };
+    let (default, mut automatic) = parse_registries(&content);
+    if !explicit_url && let Some(url) = default {
+        config.url = url;
+    }
+    // Never redirect an explicitly configured authentication provider.
+    for key in config.scoped.keys() {
+        let key = key.trim();
+        automatic.remove(key.strip_prefix('@').unwrap_or(key));
+    }
+    config.scoped.extend(automatic);
+}
 
 #[cfg(test)]
 fn parse_token_from_content(content: &str) -> Option<String> {
@@ -21,28 +137,6 @@ fn parse_token_from_content(content: &str) -> Option<String> {
         // Format: _authToken=TOKEN or //registry.example.com/:_authToken=TOKEN
         if let Some(token_part) = extract_auth_token(line) {
             return resolve_env_var(token_part);
-        }
-    }
-
-    None
-}
-
-#[cfg(test)]
-fn parse_registry_from_content(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let line = line.trim();
-
-        // Skip comments
-        if line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-
-        // Look for registry=URL pattern
-        if let Some(url) = line.strip_prefix("registry=") {
-            let url = url.trim();
-            if !url.is_empty() {
-                return Some(url.to_string());
-            }
         }
     }
 
@@ -164,7 +258,7 @@ _authToken=real_token
     fn test_parse_registry_url() {
         let content = "registry=https://npm.company.com";
         assert_eq!(
-            parse_registry_from_content(content),
+            parse_registries(content).0,
             Some("https://npm.company.com".to_string())
         );
     }
@@ -178,7 +272,7 @@ _authToken=secret
 save-exact=true
 "#;
         assert_eq!(
-            parse_registry_from_content(content),
+            parse_registries(content).0,
             Some("https://private.registry.com".to_string())
         );
     }
@@ -193,5 +287,118 @@ save-exact=true
     fn test_missing_env_var_returns_none() {
         let content = "_authToken=${NONEXISTENT_VAR_12345}";
         assert_eq!(parse_token_from_content(content), None);
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn reads_project_entries_and_ignores_auth() {
+        let (default, scoped) = parse_registries(
+            r#"
+; registry=https://ignored.example
+registry = https://old.example/
+registry = "https://packages.example/api/npm/all/" ; comment
+@tools:registry=https://packages.example/api/npm/tools/
+@tools:registry = https://tools.example/ # last wins
+@other:registry='https://other.example/npm/'
+_authToken=ignored
+//tools.example/:_authToken=ignored
+"#,
+        );
+        assert_eq!(
+            default.as_deref(),
+            Some("https://packages.example/api/npm/all")
+        );
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped["tools"].url, "https://tools.example");
+        assert_eq!(scoped["other"].url, "https://other.example/npm");
+        assert!(scoped["tools"].auth.is_none());
+    }
+
+    #[test]
+    fn malformed_private_urls_never_become_public_lookups() {
+        for value in [
+            "",
+            "http://private.example",
+            "https:private.example",
+            "https:///private.example",
+            "https://user:pass@example.org",
+            "https://example.org/?token=test",
+            "file:///tmp",
+            "https://example.org/${TOKEN}",
+        ] {
+            let (default, scoped) =
+                parse_registries(&format!("registry={value}\n@private:registry={value}"));
+            assert_eq!(default.as_deref(), Some(BLOCKED));
+            assert_eq!(scoped["private"].url, BLOCKED);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_registry_overrides_are_independent_and_projects_are_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let mut npm = NpmRegistryConfig::default();
+        apply_project(root.path(), &mut npm, false).await;
+        assert_eq!(npm.url, crate::config::DEFAULT_NPM_REGISTRY_URL);
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "registry=https://project.example/\n@dev:registry=https://dev.example/\n@tools:registry=https://tools.example/",
+        ).unwrap();
+        npm.url = "https://manual.example".into();
+        npm.scoped.insert(
+            "@dev".into(),
+            NpmScopedConfig {
+                url: "https://manual-dev.example".into(),
+                auth: Some(crate::config::AuthConfig {
+                    auth_type: "env".into(),
+                    variable: "EXAMPLE_TOKEN".into(),
+                }),
+            },
+        );
+        apply_project(root.path(), &mut npm, true).await;
+        assert_eq!(npm.url_for("react"), "https://manual.example");
+        assert_eq!(npm.url_for("@dev/lib"), "https://manual-dev.example");
+        assert_eq!(
+            npm.scoped["@dev"].auth.as_ref().unwrap().variable,
+            "EXAMPLE_TOKEN"
+        );
+        assert_eq!(npm.url_for("@tools/lib"), "https://tools.example");
+        let mut project = NpmRegistryConfig::default();
+        apply_project(root.path(), &mut project, false).await;
+        assert_eq!(project.url_for("@unmapped/lib"), "https://project.example");
+        assert_eq!(project.url_for("@dev/lib"), "https://dev.example");
+    }
+
+    #[tokio::test]
+    async fn invalid_project_file_blocks_automatic_lookups_but_preserves_manual_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".npmrc");
+        for content in [vec![0xff], vec![b'x'; MAX_NPMRC_BYTES as usize + 1]] {
+            std::fs::write(&path, content).unwrap();
+            let mut npm = NpmRegistryConfig::default();
+            apply_project(root.path(), &mut npm, false).await;
+            assert_eq!(npm.url_for("example"), BLOCKED);
+            npm.url = "https://manual.example".into();
+            apply_project(root.path(), &mut npm, true).await;
+            assert_eq!(npm.url_for("example"), "https://manual.example");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn does_not_follow_parent_files_or_symlinks() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir_in(parent.path()).unwrap();
+        let path = parent.path().join(".npmrc");
+        std::fs::write(&path, "registry=https://parent.example/").unwrap();
+        let mut npm = NpmRegistryConfig::default();
+        apply_project(project.path(), &mut npm, false).await;
+        assert_eq!(npm.url, crate::config::DEFAULT_NPM_REGISTRY_URL);
+        std::os::unix::fs::symlink(path, project.path().join(".npmrc")).unwrap();
+        apply_project(project.path(), &mut npm, false).await;
+        assert_eq!(npm.url, BLOCKED);
     }
 }

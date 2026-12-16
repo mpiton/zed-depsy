@@ -7,7 +7,7 @@
 //!
 //! - **Base URL**: `https://registry.npmjs.org`
 //! - **API Version**: Registry API (stable)
-//! - **Authentication**: Bearer token from `.npmrc` (optional)
+//! - **Authentication**: Optional bearer token from an environment variable configured for a scope
 //! - **CORS**: Enabled for browser-based access
 //!
 //! ## Rate Limiting
@@ -295,6 +295,10 @@ impl Registry for NpmRegistry {
 
         // Get the appropriate registry URL (may differ for scoped packages)
         let registry_url = self.get_registry_url(package_name);
+        anyhow::ensure!(
+            registry_url != crate::auth::npmrc::BLOCKED,
+            "Cannot use the project .npmrc registry. Check its HTTPS URL"
+        );
         let url = format!("{registry_url}/{encoded_name}");
 
         // Build request with optional authentication

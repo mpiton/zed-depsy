@@ -1335,6 +1335,28 @@ mod tests {
     }
 
     #[test]
+    fn breakdown_uses_the_plain_hint_for_upper_bounded_ranges() {
+        let info = make_version_info("2.0.0");
+        for range in ["<2.0.0", "<=2.0.0", "<2"] {
+            let dep = make_test_dep_with_resolved("pkg", range, "1.5.0");
+            let hint = super::create_inlay_hint(
+                &dep,
+                Some(&info),
+                FileType::Npm,
+                DeprecatedFilter::default(),
+                &npm_breakdown_config(),
+                Some(&npm_document()),
+            )
+            .unwrap();
+            assert!(
+                matches!(&hint.label, InlayHintLabel::String(label) if label == " -> 2.0.0"),
+                "{range}: {:?}",
+                hint.label
+            );
+        }
+    }
+
+    #[test]
     fn npm_breakdown_base_agrees_with_manifest_operators() {
         for (spec, locked, expected) in [
             ("1.2.0", "1.8.0", "1.2.0"),

@@ -30,6 +30,10 @@ pub(crate) struct NpmUpdate {
 /// while it still satisfies the manifest, for example after a fresh install.
 pub(crate) fn npm_update_base(dep: &Dependency) -> Option<Version> {
     let range = npm_spec_range(dep.declared_spec());
+    // An upper bound provides no declared floor for clickable updates.
+    if range.starts_with('<') {
+        return None;
+    }
     if let Ok(exact) = Version::parse(range) {
         return Some(exact);
     }

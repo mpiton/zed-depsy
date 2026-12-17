@@ -49,6 +49,8 @@ pub struct VulnSources<'a> {
 pub struct PackageFilters<'a> {
     /// First-line presentation for dependency warnings.
     pub inline_mode: InlineMode,
+    /// Whether to suppress direct and transitive vulnerability diagnostics.
+    pub hide_vulnerabilities: bool,
     /// Package names (wildcards supported) that should be skipped.
     pub ignored: &'a [String],
     /// Packages whose deprecation is not reported.
@@ -162,7 +164,7 @@ pub async fn create_diagnostics(
                     &version_info,
                     filters.inline_mode,
                 ));
-            } else {
+            } else if !filters.hide_vulnerabilities {
                 // Add vulnerability diagnostic (summary) only if not deprecated or yanked.
                 // Per-document transitive vulns are sourced from vulns.transitive to avoid
                 // cross-workspace contamination from the shared global version_cache.
@@ -205,6 +207,9 @@ fn reported_transitive_vulns<'a>(
     min_severity: Option<&VulnerabilitySeverity>,
     filters: &PackageFilters<'_>,
 ) -> Vec<&'a TransitiveVuln> {
+    if filters.hide_vulnerabilities {
+        return Vec::new();
+    }
     vulns
         .transitive
         .get(&dep.name)
@@ -2096,6 +2101,70 @@ mod tests {
             vuln_diags[0].message
         );
         assert_eq!(vuln_diags[0].severity, Some(DiagnosticSeverity::ERROR));
+    }
+
+    #[tokio::test]
+    async fn disabling_vulnerability_diagnostics_keeps_version_and_local_diagnostics() {
+        let deps = [
+            create_test_dependency("registry-dep", "1.0.0", 1),
+            Dependency {
+                local_source: true,
+                ..create_test_dependency("local-dep", "1.0.0", 2)
+            },
+        ];
+        let cache = MemoryCache::new();
+        cache
+            .insert(
+                "test:registry-dep".to_owned(),
+                VersionInfo {
+                    latest: Some("2.0.0".into()),
+                    vulnerabilities: vec![high_vulnerability()],
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let transitive = deps
+            .iter()
+            .map(|dep| {
+                (
+                    dep.name.clone(),
+                    vec![TransitiveVuln {
+                        package_name: "scheduler".into(),
+                        package_version: "1.2.3".into(),
+                        vulnerability: high_vulnerability(),
+                    }],
+                )
+            })
+            .collect();
+        let osv_results = VulnerabilityCache::with_ttl(3600);
+        let sources = VulnSources {
+            osv_results: &osv_results,
+            transitive: &transitive,
+        };
+        let build = |hide_vulnerabilities| {
+            create_diagnostics(
+                &deps,
+                &cache,
+                |name| format!("test:{name}"),
+                Some(VulnerabilitySeverity::Low),
+                FileType::Cargo,
+                sources,
+                PackageFilters {
+                    hide_vulnerabilities,
+                    ..Default::default()
+                },
+            )
+        };
+        let visible = build(false).await;
+        assert_eq!(visible.len(), 3);
+        assert!(visible[1].message.contains("scheduler@1.2.3"));
+        assert!(visible[2].message.contains("scheduler@1.2.3"));
+
+        let hidden = build(true).await;
+        assert_eq!(hidden.len(), 2);
+        assert_eq!(hidden[0], visible[0]);
+        assert_eq!(hidden[1].message, "→ Local");
     }
 
     #[tokio::test]

@@ -67,14 +67,23 @@ impl Default for InlayHintsConfig {
 }
 
 /// How dependency warnings appear at the end of a line in Zed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InlineMode {
     Compact,
     Off,
     #[default]
-    #[serde(other)]
     Full,
+}
+
+impl<'de> Deserialize<'de> for InlineMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("compact") => Self::Compact,
+            Some("off") => Self::Off,
+            _ => Self::Full,
+        })
+    }
 }
 
 /// Diagnostics configuration
@@ -549,10 +558,13 @@ mod tests {
     fn inline_mode_does_not_change_scanning_or_other_options() {
         assert_eq!(Config::default().diagnostics.inline, InlineMode::Full);
         for (value, expected) in [
-            ("compact", InlineMode::Compact),
-            ("off", InlineMode::Off),
-            ("full", InlineMode::Full),
-            ("unknown", InlineMode::Full),
+            (json!("compact"), InlineMode::Compact),
+            (json!("off"), InlineMode::Off),
+            (json!("full"), InlineMode::Full),
+            (json!("unknown"), InlineMode::Full),
+            (json!(null), InlineMode::Full),
+            (json!(true), InlineMode::Full),
+            (json!({"unexpected": "off"}), InlineMode::Full),
         ] {
             let config = Config::from_init_options(Some(json!({
                 "diagnostics": { "inline": value },

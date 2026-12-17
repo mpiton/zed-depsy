@@ -9,9 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Choose `full` (default), `compact` or `off` for `diagnostics.inline` in Depsy's
-  initialization options. Keep dependency warnings available on hover and in
-  Project Diagnostics while shortening or hiding their inline text.
+- Set `lsp.depsy.initialization_options.diagnostics.inline` to `full` (default)
+  for standard warnings, `compact` for short warnings without repeated hint
+  markers, or `off` to hide the inline warning text. The display modes preserve
+  hover details and Project Diagnostics. To show inline diagnostics, enable
+  `diagnostics.inline.enabled` in Zed.
 
 ### Changed
 

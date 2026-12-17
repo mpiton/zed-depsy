@@ -52,8 +52,8 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::cache::{HybridCache, ReadCache};
 use crate::config::{
-    Config, DEFAULT_MAVEN_REGISTRY_URL, DEFAULT_NPM_REGISTRY_URL, DeprecatedConfig, InlineMode,
-    RegistriesConfig, is_package_ignored,
+    Config, DEFAULT_MAVEN_REGISTRY_URL, DEFAULT_NPM_REGISTRY_URL, InlineMode, RegistriesConfig,
+    is_package_ignored,
 };
 use crate::document::DocumentState;
 use crate::file_types::{FileType, is_pnpm_workspace};
@@ -590,20 +590,15 @@ impl ProcessingContext {
         }) else {
             return;
         };
-        let (diagnostics_enabled, severity_filter, deprecated, inline_mode) = self
-            .config
-            .read()
-            .map(|c| {
-                (
-                    c.diagnostics.enabled,
-                    c.security
-                        .show_diagnostics
-                        .then(|| c.security.min_severity_level()),
-                    c.deprecated.clone(),
-                    c.diagnostics.inline,
-                )
-            })
-            .unwrap_or((true, None, DeprecatedConfig::default(), InlineMode::Full));
+        let (diagnostics_enabled, security, deprecated, inline_mode) = {
+            let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
+            (
+                config.diagnostics.enabled,
+                config.security.clone(),
+                config.deprecated.clone(),
+                config.diagnostics.inline,
+            )
+        };
         let ignored_packages = ignored_packages(&self.config);
         if !diagnostics_enabled {
             return;
@@ -624,7 +619,7 @@ impl ProcessingContext {
                     .cloned()
                     .unwrap_or_else(|| cache_key_for(&registries, file_type, name, None))
             },
-            severity_filter,
+            Some(security.min_severity_level()),
             file_type,
             VulnSources {
                 osv_results: &self.vuln_cache,
@@ -632,6 +627,7 @@ impl ProcessingContext {
             },
             PackageFilters {
                 inline_mode,
+                hide_vulnerabilities: !security.show_diagnostics,
                 ignored: &ignored_packages,
                 deprecated: deprecated.diagnostics(),
             },
@@ -1962,7 +1958,7 @@ impl LanguageServer for DepsyBackend {
         // Read config values and drop the guard immediately so it doesn't cross await points.
         // A poisoned lock still holds the configuration, so the hints and the ignore list
         // stay as configured.
-        let (show_up_to_date, deprecated, show_vulnerabilities, show_yanked) = {
+        let (show_up_to_date, deprecated, show_vulnerabilities, reported_threshold, show_yanked) = {
             let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
             if !config.inlay_hints.enabled {
                 return Ok(Some(vec![]));
@@ -1980,7 +1976,11 @@ impl LanguageServer for DepsyBackend {
             (
                 config.inlay_hints.show_up_to_date,
                 deprecated,
-                config.security.show_in_hints && show_marker(config.security.show_diagnostics),
+                config.security.show_in_hints && config.diagnostics.inline != InlineMode::Off,
+                (config.diagnostics.inline == InlineMode::Compact
+                    && config.diagnostics.enabled
+                    && config.security.show_diagnostics)
+                    .then(|| config.security.min_severity_level()),
                 show_marker(true),
             )
         };
@@ -2048,11 +2048,21 @@ impl LanguageServer for DepsyBackend {
                 // Only change the owned hint data. Hover and diagnostics read the
                 // original advisories and yanked versions from the cache.
                 if let Some(info) = &mut version_info {
-                    if !show_yanked {
-                        info.yanked_versions.clear();
-                    }
                     if !show_vulnerabilities {
                         info.vulnerabilities.clear();
+                    } else if let Some(min) = &reported_threshold {
+                        let deprecation_reported = info.deprecated
+                            && !deprecated
+                                .diagnostics()
+                                .hides_dependency(&dep, file_type.to_ecosystem());
+                        if !deprecation_reported && !info.is_version_yanked(dep.effective_version())
+                        {
+                            info.vulnerabilities
+                                .retain(|v| !v.severity.meets_threshold(min));
+                        }
+                    }
+                    if !show_yanked {
+                        info.yanked_versions.clear();
                     }
                 }
                 create_inlay_hint(
@@ -3721,16 +3731,38 @@ mod tests {
             },
         );
 
-        for (mode, enabled, expected) in [
-            (InlineMode::Full, true, " ⚠ 1 vuln -> 2.0.0"),
-            (InlineMode::Compact, true, " -> 2.0.0"),
-            (InlineMode::Compact, false, " ⚠ 1 vuln -> 2.0.0"),
-            (InlineMode::Off, true, " -> 2.0.0"),
+        for (mode, enabled, show_security, min_severity, expected) in [
+            (InlineMode::Full, true, true, "low", " ⚠ 1 vuln -> 2.0.0"),
+            (InlineMode::Compact, true, true, "high", " -> 2.0.0"),
+            (
+                InlineMode::Compact,
+                true,
+                true,
+                "critical",
+                " ⚠ 1 vuln -> 2.0.0",
+            ),
+            (
+                InlineMode::Compact,
+                true,
+                false,
+                "low",
+                " ⚠ 1 vuln -> 2.0.0",
+            ),
+            (
+                InlineMode::Compact,
+                false,
+                true,
+                "low",
+                " ⚠ 1 vuln -> 2.0.0",
+            ),
+            (InlineMode::Off, true, true, "low", " -> 2.0.0"),
         ] {
             {
                 let mut config = backend.config.write().unwrap();
                 config.diagnostics.inline = mode;
                 config.diagnostics.enabled = enabled;
+                config.security.show_diagnostics = show_security;
+                config.security.min_severity = min_severity.into();
             }
             let hints = backend
                 .inlay_hint(InlayHintParams {

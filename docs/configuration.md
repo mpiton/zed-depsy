@@ -95,9 +95,9 @@ Set `lsp.depsy.initialization_options.diagnostics.inline` in Zed. This does not 
 - `compact` displays a combined count of direct and transitive findings or a short status such as `⚠ Deprecated`. The details follow on subsequent lines in project diagnostics.
 - `off` hides the inline warning text. Zed trims messages before rendering their first line, so Depsy uses a zero-width space on that line. A small background mark may remain.
 
-Zed shows the first line of each diagnostic inline when `diagnostics.inline.enabled` is enabled in the editor. Its severity filter still applies. In `compact` mode, Depsy omits repeated warning markers from version hints when it publishes the corresponding diagnostics. In `off` mode, version hints remain visible without warning markers.
+Zed shows the first line of each diagnostic inline when `diagnostics.inline.enabled` is enabled in the editor. Its severity filter still applies. In `compact` mode, Depsy omits repeated warning markers from version hints when it publishes the corresponding diagnostics. Vulnerabilities below `security.min_severity` can still appear in version hints if `security.show_in_hints` is enabled. In `off` mode, version hints remain visible without warning markers.
 
-Version update and local dependency diagnostics are unchanged. Depsy requests one space on each side of its version hints in all three modes.
+Version update diagnostics and the informational `→ Local` message keep their standard format. A transitive vulnerability warning on a local path or Git dependency follows `diagnostics.inline`. Depsy requests one space on each side of its version hints in all three modes.
 
 **Example:**
 ```json

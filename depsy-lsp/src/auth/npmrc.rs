@@ -104,7 +104,7 @@ fn parse_registries(text: &str) -> ProjectNpmRegistries {
                 // A package-specific typo must not replace a real scope mapping.
                 result
                     .scoped
-                    .entry(name.to_owned())
+                    .entry_ref(name)
                     .or_insert(ProjectNpmRoute::Blocked);
             } else {
                 tracing::warn!("Cannot identify .npmrc scope. Blocking unmapped scoped packages");

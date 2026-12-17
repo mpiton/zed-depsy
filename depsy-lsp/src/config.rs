@@ -658,7 +658,8 @@ mod tests {
                 "diagnostics": { "inline": value },
                 "security": { "min_severity": "medium" },
                 "inlay_hints": { "show_up_to_date": false }
-            })));
+            })))
+            .unwrap();
             assert_eq!(config.diagnostics.inline, expected);
             assert!(config.security.enabled && config.security.show_diagnostics);
             assert_eq!(config.security.min_severity, "medium");

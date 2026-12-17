@@ -497,10 +497,13 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
         let server = MockServer::start().await;
-        let registry = NpmRegistry {
-            base_url: server.uri(),
-            ..NpmRegistry::default()
-        };
+        let registry = NpmRegistry::with_client_and_config(
+            create_shared_client().unwrap(),
+            &NpmRegistryConfig {
+                url: Some(server.uri()),
+                ..Default::default()
+            },
+        );
         let published = "2024-01-02T03:04:05Z";
         for (name, unpublished) in [
             ("artifactory", json!(null)),

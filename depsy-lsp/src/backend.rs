@@ -3909,7 +3909,8 @@ mod tests {
                     "show_diagnostics": show_diagnostics,
                     "min_severity": min_severity,
                 },
-            })));
+            })))
+            .unwrap();
             assert_eq!(
                 single_hint_label(backend, &uri).await.as_deref(),
                 Some(expected)
@@ -4013,7 +4014,8 @@ mod tests {
             *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
                 "diagnostics": { "inline": inline, "enabled": diagnostics },
                 "deprecated": { "show_diagnostics": deprecation_diagnostics },
-            })));
+            })))
+            .unwrap();
             cache_hint_document(
                 backend,
                 &uri,

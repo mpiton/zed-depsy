@@ -50,9 +50,9 @@ Set `lsp.depsy.initialization_options.inlay_hints.show_version_breakdown` to `tr
 "example": "1.2.3"  ↑ latest 3.0.0 | ↑ major 2.8.1 | ↑ minor 1.9.0 | ↑ patch 1.2.5
 ```
 
-Depsy uses the resolved version when available, otherwise the version in the manifest (including simple `^` and `~` ranges). It shows the npm `latest` tag first, then the highest stable release in the next available major, the current major, and the current minor. It skips duplicates, prereleases and releases above `latest`. Specs without a usable version keep the standard hint.
+Depsy starts from the version declared in `package.json`. For a range, it uses the version from the lockfile when that version still satisfies the current range. It offers the stable `latest` tag, then the highest eligible release in the next available major, the current major, and the current minor. It skips duplicate targets, prereleases, deprecated releases and versions above `latest`.
 
-Click a version label in Zed to apply that update to the open manifest. For example, clicking `patch 1.2.5` changes `^1.2.3` to `^1.2.5`. You can undo the edit. Depsy does not run the package manager or modify the lockfile. The code action menu still targets `latest`.
+Click a version label with an update command to apply it to the open manifest. For example, clicking `patch 1.2.5` changes `^1.2.3` to `^1.2.5`. A target that leaves the range unchanged is informational. Catalog references and compound ranges keep the regular hint when Depsy cannot apply any of the targets. You can undo the edit. Depsy does not run the package manager or modify the lockfile. The code action menu still targets `latest`.
 
 ### Vulnerabilities Detected
 

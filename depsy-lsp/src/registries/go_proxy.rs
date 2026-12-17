@@ -199,6 +199,7 @@ impl Registry for GoProxyRegistry {
             yanked_versions: vec![], // Not applicable to Go
             release_dates,
             transitive_vulnerabilities: vec![],
+            deprecated_versions: Vec::new(),
         })
     }
 }

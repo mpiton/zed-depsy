@@ -74,8 +74,8 @@ use crate::providers::code_actions::create_code_actions;
 use crate::providers::completion::{fmt_release_age, get_completions};
 use crate::providers::diagnostics::{PackageFilters, VulnSources, create_diagnostics};
 use crate::providers::document_links::create_document_links;
-use crate::providers::inlay_hints::{NpmUpdate, UPDATE_NPM, create_configured_inlay_hint};
-use crate::providers::version_edit::render_version_update;
+use crate::providers::inlay_hints::create_inlay_hint;
+use crate::providers::npm_updates::{NpmUpdate, UPDATE_NPM, build_edit};
 use crate::registries::cargo_sparse::CargoSparseRegistry;
 use crate::registries::crates_io::CratesIoRegistry;
 use crate::registries::go_proxy::GoProxyRegistry;
@@ -802,68 +802,39 @@ pub struct DepsyBackend {
     debounce_tasks: Arc<DashMap<Url, (u64, tokio::task::JoinHandle<()>)>>,
     /// Generation counter for debounce tasks (incremented on each spawn)
     debounce_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Pending content changes awaiting debounce completion
-    pending_changes: Arc<DashMap<Url, String>>,
-    npm_hint_documents: DashMap<Url, (i32, String)>,
+    /// Current editor text for clickable manifests or a pending debounce task.
+    open_buffers: Arc<DashMap<Url, OpenBuffer>>,
     /// Which processing pass owns each open document
     doc_passes: Arc<DocPasses>,
     /// Background task refreshing open documents (see [`refresh`])
     refresh_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+struct OpenBuffer {
+    version: i32,
+    text: Arc<str>,
+}
+
 impl DepsyBackend {
-    fn track_npm_hints(&self, uri: &Url, version: i32, text: &str) {
-        if uri.path().ends_with("/package.json")
+    fn keeps_npm_buffer(&self, uri: &Url) -> bool {
+        uri.path().ends_with("/package.json")
             && self
                 .config
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .inlay_hints
                 .show_version_breakdown
-        {
-            self.npm_hint_documents
-                .insert(uri.clone(), (version, text.to_owned()));
-        } else {
-            self.npm_hint_documents.remove(uri);
-        }
     }
 
-    // Reparse the current buffer on click. Cached dependencies can lag behind FULL sync.
-    fn npm_hint_edit(&self, update: NpmUpdate) -> Option<WorkspaceEdit> {
-        let snapshot = self.npm_hint_documents.get(&update.document.uri)?;
-        if snapshot.0 != update.document.version
-            || !semver::Version::parse(&update.target).ok()?.pre.is_empty()
-        {
-            return None;
+    fn npm_hint_edit(&self, update: NpmUpdate) -> std::result::Result<WorkspaceEdit, &'static str> {
+        if !self.keeps_npm_buffer(&update.document.uri) {
+            return Err("clickable updates are unavailable for this document");
         }
-        let dep = self.npm_parser.parse(&snapshot.1).into_iter().find(|dep| {
-            dep.name == update.name
-                && dep.version == update.original
-                && dep.version_span.line == update.start.line
-                && dep.version_span.line_start == update.start.character
-        })?;
-        let span = &dep.version_span;
-        let line = snapshot.1.lines().nth(span.line as usize)?;
-        let pos = |byte: u32| {
-            Some(Position::new(
-                span.line,
-                u32::try_from(line.get(..byte as usize)?.encode_utf16().count()).ok()?,
-            ))
-        };
-        let edit = TextEdit {
-            range: Range::new(pos(span.line_start)?, pos(span.line_end)?),
-            new_text: render_version_update(&dep, &update.target, FileType::Npm)?,
-        };
-        Some(WorkspaceEdit {
-            document_changes: Some(DocumentChanges::Edits(vec![TextDocumentEdit {
-                text_document: OptionalVersionedTextDocumentIdentifier {
-                    uri: update.document.uri,
-                    version: Some(update.document.version),
-                },
-                edits: vec![OneOf::Left(edit)],
-            }])),
-            ..Default::default()
-        })
+        let snapshot = self
+            .open_buffers
+            .get(&update.document.uri)
+            .ok_or("the document is no longer open")?;
+        build_edit(&snapshot.text, snapshot.version, update)
     }
 
     /// Create a new [`DepsyBackend`] with default configuration, parsers,
@@ -996,8 +967,7 @@ impl DepsyBackend {
             advisory_cleanup_handles: Arc::new(tokio::sync::Mutex::new(advisory_cleanup_handles)),
             debounce_tasks: Arc::new(DashMap::new()),
             debounce_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            pending_changes: Arc::new(DashMap::new()),
-            npm_hint_documents: DashMap::new(),
+            open_buffers: Arc::new(DashMap::new()),
             doc_passes: Arc::new(DocPasses::default()),
             refresh_task: std::sync::Mutex::new(None),
         }
@@ -1903,7 +1873,15 @@ impl LanguageServer for DepsyBackend {
         let uri = params.text_document.uri;
         let content = params.text_document.text;
 
-        self.track_npm_hints(&uri, params.text_document.version, &content);
+        if self.keeps_npm_buffer(&uri) {
+            self.open_buffers.insert(
+                uri.clone(),
+                OpenBuffer {
+                    version: params.text_document.version,
+                    text: Arc::from(content.as_str()),
+                },
+            );
+        }
         tracing::debug!("Document opened: {}", uri);
         self.process_document(&uri, &content).await;
     }
@@ -1924,10 +1902,16 @@ impl LanguageServer for DepsyBackend {
         if let Some(change) = content_changes.pop() {
             tracing::debug!("Document changed: {}", uri);
 
-            self.track_npm_hints(&uri, params.text_document.version, &change.text);
-            // Store pending content
-            self.pending_changes
-                .insert(uri.clone(), change.text.clone());
+            let version = params.text_document.version;
+            let content: Arc<str> = Arc::from(change.text);
+            let keep_buffer = self.keeps_npm_buffer(&uri);
+            self.open_buffers.insert(
+                uri.clone(),
+                OpenBuffer {
+                    version,
+                    text: Arc::clone(&content),
+                },
+            );
 
             // Cancel any existing debounce task for this URI
             if let Some((_, (_, handle))) = self.debounce_tasks.remove(&uri) {
@@ -1947,8 +1931,7 @@ impl LanguageServer for DepsyBackend {
             // Create processing context for the spawned task
             let ctx = self.create_processing_context().await;
             let uri_clone = uri.clone();
-            let content = change.text;
-            let pending_changes = Arc::clone(&self.pending_changes);
+            let open_buffers = Arc::clone(&self.open_buffers);
             let debounce_tasks = Arc::clone(&self.debounce_tasks);
 
             // Spawn debounced processing task
@@ -1956,17 +1939,20 @@ impl LanguageServer for DepsyBackend {
                 // Wait for debounce period
                 tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
 
-                // Check if this is still the latest content (no newer changes)
-                let should_process = pending_changes
+                // A buffer version can reset after reopen. The shared text identifies this change.
+                let is_current = |buffer: &OpenBuffer| {
+                    buffer.version == version && Arc::ptr_eq(&buffer.text, &content)
+                };
+                let should_process = open_buffers
                     .get(&uri_clone)
-                    .map(|v| *v == content)
-                    .unwrap_or(false);
+                    .is_some_and(|buffer| is_current(&buffer));
 
                 if should_process {
                     tracing::debug!("Processing document after debounce: {}", uri_clone);
                     ctx.process_document(&uri_clone, &content).await;
-                    // Only clear our own entry: a newer `did_change` may have stored its content while this pass was still running
-                    pending_changes.remove_if(&uri_clone, |_, pending| *pending == content);
+                    if !keep_buffer {
+                        open_buffers.remove_if(&uri_clone, |_, buffer| is_current(buffer));
+                    }
                 }
 
                 // Clean up task handle only if generation matches (no newer task spawned)
@@ -1990,7 +1976,9 @@ impl LanguageServer for DepsyBackend {
             if let Some((_, (_, handle))) = self.debounce_tasks.remove(&uri) {
                 handle.abort();
             }
-            self.pending_changes.remove(&uri);
+            if !self.keeps_npm_buffer(&uri) {
+                self.open_buffers.remove(&uri);
+            }
 
             // Process immediately on save
             self.process_document(&uri, &text).await;
@@ -2005,8 +1993,7 @@ impl LanguageServer for DepsyBackend {
         if let Some((_, (_, handle))) = self.debounce_tasks.remove(&uri) {
             handle.abort();
         }
-        self.npm_hint_documents.remove(&uri);
-        self.pending_changes.remove(&uri);
+        self.open_buffers.remove(&uri);
 
         // Unclaim first so a pass still in flight cannot re-insert the document
         self.doc_passes.release(&uri);
@@ -2031,10 +2018,14 @@ impl LanguageServer for DepsyBackend {
 
         let uri = &params.text_document.uri;
 
-        let document = self
-            .npm_hint_documents
-            .get(uri)
-            .map(|snapshot| VersionedTextDocumentIdentifier::new(uri.clone(), snapshot.0));
+        let document =
+            if inlay_hints.show_version_breakdown && uri.path().ends_with("/package.json") {
+                self.open_buffers.get(uri).map(|snapshot| {
+                    VersionedTextDocumentIdentifier::new(uri.clone(), snapshot.version)
+                })
+            } else {
+                None
+            };
         // Clone doc data out of DashMap before any await points to avoid holding
         // the non-Send DashMap Ref guard across await boundaries.
         let (file_type, visible_deps) = {
@@ -2092,7 +2083,7 @@ impl LanguageServer for DepsyBackend {
             .into_iter()
             .zip(version_infos)
             .filter_map(|(dep, version_info)| {
-                create_configured_inlay_hint(
+                create_inlay_hint(
                     &dep,
                     version_info.as_ref(),
                     file_type,
@@ -2308,16 +2299,37 @@ impl LanguageServer for DepsyBackend {
     ) -> Result<Option<serde_json::Value>> {
         match params.command.as_str() {
             UPDATE_NPM => {
-                let edit = params
-                    .arguments
-                    .into_iter()
-                    .next()
-                    .and_then(|arg| serde_json::from_value(arg).ok())
-                    .and_then(|update| self.npm_hint_edit(update));
-                let Some(edit) = edit else {
+                let Some(arg) = params.arguments.into_iter().next() else {
+                    tracing::warn!("npm update command has no argument");
                     return Ok(Some(false.into()));
                 };
-                let result = self.client.apply_edit(edit).await?;
+                let update = match serde_json::from_value(arg) {
+                    Ok(update) => update,
+                    Err(error) => {
+                        tracing::warn!(%error, "Invalid npm update command argument");
+                        return Ok(Some(false.into()));
+                    }
+                };
+                let edit = match self.npm_hint_edit(update) {
+                    Ok(edit) => edit,
+                    Err(reason) => {
+                        tracing::warn!(reason, "Skipped npm update");
+                        return Ok(Some(false.into()));
+                    }
+                };
+                let result = match self.client.apply_edit(edit).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        tracing::warn!(%error, "Editor failed to apply npm update");
+                        return Err(error);
+                    }
+                };
+                if !result.applied {
+                    tracing::warn!(
+                        reason = result.failure_reason.as_deref(),
+                        "Editor declined npm update"
+                    );
+                }
                 Ok(Some(result.applied.into()))
             }
             "depsy/generateReport" => {
@@ -3423,7 +3435,10 @@ mod tests {
             })
             .await;
 
-        let pending = backend.pending_changes.get(&uri).map(|text| text.clone());
+        let pending = backend
+            .open_buffers
+            .get(&uri)
+            .map(|buffer| Arc::clone(&buffer.text));
         // Closing aborts the debounce task before it can reach the real npm registry
         backend
             .did_close(DidCloseTextDocumentParams {
@@ -3448,7 +3463,7 @@ mod tests {
             })
             .await;
 
-        assert!(backend.pending_changes.is_empty());
+        assert!(backend.open_buffers.is_empty());
         assert!(backend.debounce_tasks.is_empty());
     }
 
@@ -4617,68 +4632,248 @@ my-fork = { git = "https://example.com/my-fork.git", registry = "corp" }
     }
 
     #[tokio::test]
-    async fn npm_hint_commands_update_only_the_selected_range_and_reject_stale_clicks() {
-        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+    async fn npm_hint_commands_apply_versioned_edits_and_reject_invalid_updates() {
+        use futures::{SinkExt, future::poll_fn};
+        use serde_json::{Value, json};
+        use tower_lsp::jsonrpc::{Request, Response};
+        use tower_service::Service;
+
+        let (mut service, socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let (mut requests, mut responses) = socket.split();
+        let (seen, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(request) = requests.next().await {
+                let Some(id) = request.id().cloned() else {
+                    continue;
+                };
+                let result = if request.method() == "workspace/applyEdit" {
+                    seen.send(request).unwrap();
+                    let applied: bool = answers.recv().await.unwrap();
+                    json!({"applied": applied})
+                } else {
+                    Value::Null
+                };
+                responses.send(Response::from_ok(id, result)).await.unwrap();
+            }
+        });
+        let initialize = Request::build("initialize")
+            .params(json!({
+                "capabilities": {"workspace": {"applyEdit": true}},
+                "initializationOptions": {
+                    "inlay_hints": {"show_version_breakdown": true},
+                    "advisory_cache": {"enabled": false},
+                    "security": {"enabled": false}
+                }
+            }))
+            .id(1)
+            .finish();
+        poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+        service.call(initialize).await.unwrap();
         let backend = service.inner();
-        backend
-            .config
-            .write()
-            .unwrap()
-            .inlay_hints
-            .show_version_breakdown = true;
+
         let uri = Url::parse("file:///example/package.json").unwrap();
-        let text = r#"{"note":"🐈","dependencies":{"pkg":"~1.2.3"}}"#;
-        backend.track_npm_hints(&uri, 7, text);
-        let dep = backend.npm_parser.parse(text).pop().unwrap();
-        let info = crate::registries::VersionInfo {
+        let text =
+            r#"{"note":"🐈","dependencies":{"pkg":"~1.2.3"},"devDependencies":{"pkg":"^1.2.3"}}"#;
+        let document = VersionedTextDocumentIdentifier::new(uri.clone(), 1);
+        let info = VersionInfo {
             latest: Some("3.0.0".into()),
             versions: ["1.2.6", "1.4.0", "2.1.0", "3.0.0"]
                 .map(String::from)
                 .to_vec(),
             ..Default::default()
         };
-        let config = backend.config.read().unwrap().inlay_hints.clone();
-        let document = VersionedTextDocumentIdentifier::new(uri.clone(), 7);
-        let hint = create_configured_inlay_hint(
-            &dep,
-            Some(&info),
-            FileType::Npm,
-            Default::default(),
-            &config,
-            Some(&document),
-        )
-        .unwrap();
-        let InlayHintLabel::LabelParts(parts) = hint.label else {
-            panic!("expected clickable versions")
-        };
-        let commands: Vec<_> = parts.into_iter().filter_map(|part| part.command).collect();
-        assert_eq!(commands.len(), 4);
-        for (command, expected) in commands
-            .iter()
-            .zip(["~3.0.0", "~2.1.0", "~1.4.0", "~1.2.6"])
-        {
+        backend
+            .version_cache
+            .insert(FileType::Npm.cache_key("pkg"), info)
+            .await;
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "json".into(), 1, text.into()),
+            })
+            .await;
+
+        let hints = backend
+            .inlay_hint(InlayHintParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                range: Range::new(Position::new(0, 0), Position::new(1, 0)),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hints.len(), 2);
+        let mut updates = Vec::new();
+        for hint in hints {
+            let InlayHintLabel::LabelParts(parts) = hint.label else {
+                panic!("expected clickable version labels");
+            };
+            let commands: Vec<_> = parts.into_iter().filter_map(|p| p.command).collect();
+            assert_eq!(commands.len(), 4);
+            let command = commands.last().unwrap();
             assert_eq!(command.command, UPDATE_NPM);
-            let update =
-                || serde_json::from_value(command.arguments.as_ref().unwrap()[0].clone()).unwrap();
-            let edit = backend.npm_hint_edit(update()).unwrap();
-            let Some(DocumentChanges::Edits(changes)) = edit.document_changes else {
-                panic!()
+            let arg = command.arguments.as_ref().unwrap()[0].clone();
+            let update: NpmUpdate = serde_json::from_value(arg.clone()).unwrap();
+            assert_eq!(update.document, document);
+            let applied = update.original.starts_with('~');
+            answer.send(applied).unwrap();
+            let execute = |args| {
+                backend.execute_command(ExecuteCommandParams {
+                    command: UPDATE_NPM.into(),
+                    arguments: args,
+                    work_done_progress_params: Default::default(),
+                })
             };
-            assert_eq!(changes[0].text_document.version, Some(7));
-            let OneOf::Left(edit) = &changes[0].edits[0] else {
-                panic!()
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), execute(vec![arg.clone()]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Some(Value::Bool(applied))
+            );
+
+            let request = observed.try_recv().unwrap();
+            let params: ApplyWorkspaceEditParams =
+                serde_json::from_value(request.params().unwrap().clone()).unwrap();
+            let Some(DocumentChanges::Edits(changes)) = params.edit.document_changes else {
+                panic!("expected versioned workspace edit");
             };
-            assert_eq!(edit.new_text, expected);
-            let start = text.split_once("~1").unwrap().0.encode_utf16().count() as u32;
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].text_document.uri, uri);
+            assert_eq!(changes[0].text_document.version, Some(1));
+            let [OneOf::Left(edit)] = changes[0].edits.as_slice() else {
+                panic!("expected exactly one text edit");
+            };
+            let prefix = if applied { "~" } else { "^" };
+            assert_eq!(edit.new_text, format!("{prefix}1.2.6"));
+            let original = format!("{prefix}1.2.3");
+            let start = text.split_once(&original).unwrap().0.encode_utf16().count() as u32;
             assert_eq!(
                 edit.range,
                 Range::new(Position::new(0, start), Position::new(0, start + 6))
             );
+            updates.push(arg);
         }
-        backend.track_npm_hints(&uri, 8, text);
-        let stale =
-            serde_json::from_value(commands[3].arguments.as_ref().unwrap()[0].clone()).unwrap();
-        assert!(backend.npm_hint_edit(stale).is_none());
+        let execute = |args| async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                backend.execute_command(ExecuteCommandParams {
+                    command: UPDATE_NPM.into(),
+                    arguments: args,
+                    work_done_progress_params: Default::default(),
+                }),
+            )
+            .await
+            .expect("rejected updates must not wait for the editor")
+        };
+        for (field, invalid) in [
+            ("name", json!("other")),
+            ("original", json!("~1.2.4")),
+            ("start", json!({"line": 0, "character": 0})),
+            ("target", json!("2.0.0-rc.1")),
+            ("target", json!("1.1.0")),
+        ] {
+            let mut arg = updates[0].clone();
+            arg[field] = invalid;
+            assert_eq!(
+                execute(vec![arg]).await.unwrap(),
+                Some(json!(false)),
+                "{field}"
+            );
+        }
+        assert_eq!(execute(vec![]).await.unwrap(), Some(json!(false)));
+        assert_eq!(
+            execute(vec![json!({"target": "invalid"})]).await.unwrap(),
+            Some(json!(false))
+        );
+
+        backend
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier::new(uri.clone(), 2),
+                content_changes: vec![full_text_change(&text.replace("~1.2.3", "~1.2.6"))],
+            })
+            .await;
+        assert_eq!(
+            execute(vec![updates.remove(0)]).await.unwrap(),
+            Some(json!(false))
+        );
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+            })
+            .await;
+        assert!(!backend.open_buffers.contains_key(&uri));
+        assert!(
+            observed.try_recv().is_err(),
+            "rejected updates must not request edits"
+        );
+    }
+
+    #[tokio::test]
+    async fn pnpm_workspace_keeps_plain_hints_and_disabled_breakdown_drops_snapshots() {
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        {
+            let mut config = backend.config.write().unwrap();
+            config.inlay_hints.show_version_breakdown = true;
+            config.security.enabled = false;
+        }
+        backend
+            .version_cache
+            .insert(
+                FileType::Npm.cache_key("pkg"),
+                VersionInfo {
+                    latest: Some("2.0.0".into()),
+                    versions: vec!["1.2.3".into(), "2.0.0".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let workspace = Url::parse("file:///example/pnpm-workspace.yaml").unwrap();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(
+                    workspace.clone(),
+                    "yaml".into(),
+                    1,
+                    "catalog:\n  pkg: ^1.2.0\n".into(),
+                ),
+            })
+            .await;
+        let hints = backend
+            .inlay_hint(InlayHintParams {
+                text_document: TextDocumentIdentifier::new(workspace.clone()),
+                range: Range::new(Position::new(0, 0), Position::new(8, 0)),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        assert!(
+            matches!(hints[0].label, InlayHintLabel::String(ref label) if label == " -> 2.0.0")
+        );
+        assert!(!backend.open_buffers.contains_key(&workspace));
+
+        backend
+            .config
+            .write()
+            .unwrap()
+            .inlay_hints
+            .show_version_breakdown = false;
+        let manifest = Url::parse("file:///example/package.json").unwrap();
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(
+                    manifest.clone(),
+                    "json".into(),
+                    1,
+                    r#"{"dependencies":{"pkg":"^1.2.0"}}"#.into(),
+                ),
+            })
+            .await;
+        assert!(!backend.open_buffers.contains_key(&manifest));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -101,6 +101,9 @@ pub struct VersionInfo {
     pub latest_prerelease: Option<String>,
     /// All available versions
     pub versions: Vec<String>,
+    /// Individual npm releases marked deprecated by the registry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deprecated_versions: Vec<String>,
     /// Package description
     pub description: Option<String>,
     /// Homepage URL

@@ -143,7 +143,7 @@ sequenceDiagram
 
 ### Key invariants
 
-- **Debounce** (coalescing rapid keystrokes into one delayed action): every `didChange` writes the new content into `pending_changes`, aborts the previous `JoinHandle`, and spawns a fresh task. After sleeping 200 ms the task verifies *its* content is still the value in `pending_changes` (an equality check on the buffered text) — if a newer keystroke arrived, that buffer was overwritten and this task exits without doing work. An `Arc<AtomicU64>` generation counter is used independently to clean up the per-URI `debounce_tasks` slot via `remove_if(stored_gen == generation)`. Full rationale in [§11 Key Design Decisions](#11-key-design-decisions).
+- **Debounce** (coalescing rapid keystrokes into one delayed action) stores the new version and text in `open_buffers`, aborts the previous `JoinHandle` and schedules a pass for the current snapshot. The generation counter keeps an older task from removing a newer task handle. See [§11 Key Design Decisions](#11-key-design-decisions).
 - **Per-document bounded concurrency:** each `process_document` call fetches through `fetch_versions` (`backend.rs`), a `buffer_unordered` stream limited to `FETCH_CONCURRENCY` (5) requests. It does **not** cap *global* registry traffic: a single document is limited to 5 concurrent registry fetches, and documents processed in parallel each get their own limit. The fetch runs in its own spawned task, so a newer edit aborting the pass does not lose the responses.
 - **Vulnerabilities never block hints:** the vuln path is a separate `tokio::spawn`. Inlay hints publish first; vulnerability diagnostics arrive in a second pass.
 - **Document state lives in `Arc<DashMap<Url, DocumentState>>`** — `DashMap` shards are independently locked, so two handlers reading different URIs never block each other. Handlers snapshot the fields they need into locals and drop the `Ref` (the `DashMap` shard reference) before any `await`, since shard references are not `Send`.
@@ -169,7 +169,8 @@ The central handler struct that implements `tower_lsp::LanguageServer`. All shar
 | `http_client: Arc<reqwest::Client>` | Shared HTTP client (one connection pool). |
 | `token_manager: Arc<TokenProviderManager>` | URL → auth-header resolution. |
 | `osv_client`, `vuln_cache`, `advisory_cache`, `negative_advisory_cache` | Vulnerability subsystem. `vuln_cache` holds the OSV result (advisories + deprecated flag) per ecosystem, name and version, for direct and transitive packages. |
-| `debounce_tasks: Arc<DashMap<Url, (u64, JoinHandle<()>)>>`, `debounce_generation: Arc<AtomicU64>`, `pending_changes: Arc<DashMap<Url, String>>` | Debounce coordination. |
+| `debounce_tasks: Arc<DashMap<Url, (u64, JoinHandle<()>)>>`, `debounce_generation: Arc<AtomicU64>` | Debounce task coordination. |
+| `open_buffers: Arc<DashMap<Url, OpenBuffer>>` | Current version and shared text for pending manifest changes and clickable npm updates. |
 | `version_cache: Arc<HybridCache>` | Two-tier version-info cache. |
 
 ### `Dependency` (`depsy-lsp/src/parsers/mod.rs`)
@@ -432,7 +433,8 @@ The five LSP feature providers are **plain functions** living in `depsy-lsp/src/
 
 | Provider | Module | Signature (abridged) | When invoked |
 |---|---|---|---|
-| **Inlay hints** | `inlay_hints.rs` | `fn create_inlay_hint(dep, version_info, file_type, deprecated, show_up_to_date) -> Option<InlayHint>` | `inlayHint` request, after `process_document` finishes. |
+| **Inlay hints** | `inlay_hints.rs` | `fn create_inlay_hint(dep, version_info, file_type, deprecated, config, document) -> Option<InlayHint>` | `inlayHint` request, after `process_document` finishes. |
+| **Clickable npm updates** | `npm_updates.rs` | `build_edit(text, version, update)` | `depsy/updateNpmVersion` command, using the current editor snapshot. |
 | **Diagnostics** | `diagnostics.rs` | `async fn create_diagnostics(deps, cache, …, file_type, vulns: VulnSources, ignored) -> Vec<Diagnostic>` | After `process_document` and again after vulnerability fetch. |
 | **Code actions** | `code_actions.rs` | `async fn create_code_actions(deps, cache, uri, range, file_type, …) -> Vec<CodeActionOrCommand>` | `codeAction` request. |
 | **Completions** | `completion.rs` | `async fn get_completions(deps, position, cache, …) -> Option<Vec<CompletionItem>>` | `completion` request when cursor is inside a version field. |
@@ -452,7 +454,7 @@ The provider functions are unit-testable in isolation — they accept any `impl 
 
 ### Inlay hint label vocabulary
 
-The labels rendered next to versions are produced exclusively by `create_inlay_hint`. The full label vocabulary (`✓`, `→ X.Y.Z`, `⚠ N vulns`, `⚠ Deprecated`, `⊘ Yanked`, `→ Local`, `? Unknown`) and rendering rules are documented in [Inlay Hints]({% link features/inlay-hints.md %}); from the architecture standpoint what matters is that `create_inlay_hint` is the single producer — no other call site emits these strings.
+`create_inlay_hint` renders the version and warning labels described in [Inlay Hints]({% link features/inlay-hints.md %}). For versioned `package.json` buffers with the breakdown enabled, `npm_updates.rs` supplies `↑ latest`, `↑ major`, `↑ minor` and `↑ patch` targets. The command reparses the current snapshot before building a versioned edit for the selected dependency.
 
 ## 10. Authentication & Private Registries
 
@@ -508,7 +510,7 @@ This section captures non-obvious choices and their rationale. Each subsection a
 
 ### Debounce via `JoinHandle::abort` + content equality check
 
-**Choice:** per-URI `JoinHandle` plus a `pending_changes: DashMap<Url, String>` buffer. On `didChange`: write the new content into `pending_changes` (overwriting any prior pending value), abort the existing handle, and spawn a new task that sleeps 200 ms then re-reads `pending_changes` and only proceeds if the buffered value still equals the content this task captured. A separate `Arc<AtomicU64>` generation counter exists solely to clean up the per-URI `debounce_tasks` slot via `remove_if(stored_gen == generation)` — it is **not** the gate for "should I run".
+**Choice:** one `open_buffers` entry holds the document version and shared text. On `didChange`, the backend replaces the snapshot, cancels the previous debounce task and schedules a pass. The task compares both the version and the snapshot identity before running. Snapshot identity distinguishes changes even when reopening a document resets its version. The task releases its own snapshot after processing unless the npm hint command needs it. `didClose` always releases the snapshot. The generation counter guards cleanup of the task handle.
 
 **Why not `tokio_util::sync::CancellationToken`?** Adding the dependency for one call site felt heavy. Abort + content equality is a handful of lines and uses only `tokio` core. Cancellation tokens shine when a long-lived task wants to be cooperatively interrupted; debounce is closer to "discard work in flight" — abort fits.
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Set `inlay_hints.show_version_breakdown` to `true` to show clickable latest,
+  major, minor and patch targets for npm `package.json`. The option defaults to
+  `false`. Each click updates the selected dependency declaration.
+
 ## [2.2.1] - 2026-11-29
 
 ### Changed

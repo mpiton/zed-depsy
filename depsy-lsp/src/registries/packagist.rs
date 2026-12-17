@@ -235,6 +235,7 @@ impl Registry for PackagistRegistry {
             yanked_versions: vec![], // Not applicable to Packagist
             release_dates,
             transitive_vulnerabilities: vec![],
+            deprecated_versions: Vec::new(),
         })
     }
 }

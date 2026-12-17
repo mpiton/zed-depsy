@@ -198,6 +198,7 @@ impl Registry for CargoSparseRegistry {
             yanked_versions,
             release_dates: HashMap::new(),
             transitive_vulnerabilities: vec![],
+            deprecated_versions: Vec::new(),
         })
     }
 }

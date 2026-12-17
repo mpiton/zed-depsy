@@ -22,10 +22,9 @@
 use core::fmt::{self, Write};
 use std::borrow::Cow;
 
-use super::version_edit::render_version_update;
+use super::npm_updates::{breakdown_label, npm_update_base, npm_version_targets};
 use tower_lsp::lsp_types::{
-    Command, InlayHint, InlayHintKind, InlayHintLabel, InlayHintLabelPart,
-    InlayHintLabelPartTooltip, Position, VersionedTextDocumentIdentifier,
+    InlayHint, InlayHintKind, InlayHintLabel, Position, VersionedTextDocumentIdentifier,
 };
 
 use crate::config::{DeprecatedFilter, InlayHintsConfig};
@@ -67,12 +66,13 @@ pub enum VersionStatus {
 /// - `version_info` — cached registry metadata, or `None` when unavailable.
 /// - `file_type` — used to format registry URLs inside tooltips.
 /// - `deprecated` — packages whose deprecation is not shown.
-/// - `show_up_to_date` — whether to emit hints for cleanly up-to-date packages.
+/// - `config` — display settings for up-to-date packages and version breakdowns.
+/// - `document` — versioned buffer identifier for clickable npm updates.
 ///
 /// # Examples
 ///
 /// ```
-/// use depsy_lsp::config::DeprecatedFilter;
+/// use depsy_lsp::config::{DeprecatedFilter, InlayHintsConfig};
 /// use depsy_lsp::providers::inlay_hints::create_inlay_hint;
 /// use depsy_lsp::file_types::FileType;
 /// use depsy_lsp::registries::VersionInfo;
@@ -90,7 +90,7 @@ pub enum VersionStatus {
 ///     local_source: false,
 /// };
 /// let info = VersionInfo { latest: Some("1.0.0".to_string()), ..Default::default() };
-/// let hint = create_inlay_hint(&dep, Some(&info), FileType::Cargo, DeprecatedFilter::default(), true).unwrap();
+/// let hint = create_inlay_hint(&dep, Some(&info), FileType::Cargo, DeprecatedFilter::default(), &InlayHintsConfig::default(), None).unwrap();
 /// assert_eq!(hint.position.line, 5);
 /// assert!(matches!(hint.label, InlayHintLabel::String(ref s) if s.contains("✓")));
 /// ```
@@ -99,31 +99,18 @@ pub fn create_inlay_hint(
     version_info: Option<&VersionInfo>,
     file_type: FileType,
     deprecated: DeprecatedFilter<'_>,
-    show_up_to_date: bool,
-) -> Option<InlayHint> {
-    create_configured_inlay_hint(
-        dep,
-        version_info,
-        file_type,
-        deprecated,
-        &InlayHintsConfig {
-            show_up_to_date,
-            ..Default::default()
-        },
-        None,
-    )
-}
-
-pub(crate) fn create_configured_inlay_hint(
-    dep: &Dependency,
-    version_info: Option<&VersionInfo>,
-    file_type: FileType,
-    deprecated: DeprecatedFilter<'_>,
     config: &InlayHintsConfig,
     document: Option<&VersionedTextDocumentIdentifier>,
 ) -> Option<InlayHint> {
+    let npm_base =
+        (config.show_version_breakdown && file_type == FileType::Npm && document.is_some())
+            .then(|| npm_update_base(dep))
+            .flatten();
     let status = match version_info {
-        Some(info) => compare_versions(dep.effective_version(), info),
+        Some(info) => match &npm_base {
+            Some(base) => compare_versions(&base.to_string(), info),
+            None => compare_versions(dep.effective_version(), info),
+        },
         None => VersionStatus::Unknown,
     };
 
@@ -144,20 +131,23 @@ pub(crate) fn create_configured_inlay_hint(
         .map(|info| info.vulnerabilities.iter().collect())
         .unwrap_or_default();
 
-    let is_deprecated = version_info.is_some_and(|info| info.deprecated);
-
-    if is_deprecated {
-        tracing::debug!("Package {} {} is deprecated", dep.name, dep.version);
-    }
-
+    let update_label = |prefix: &str, latest: &str| {
+        if let (Some(base), Some(info), Some(document)) = (&npm_base, version_info, document)
+            && let Some(targets) = npm_version_targets(base, latest, info)
+            && let Some(label) = breakdown_label(prefix, targets, dep, document)
+        {
+            return label;
+        }
+        plain(&format!("{prefix}-> {latest}"))
+    };
     let (label, tooltip) = create_hint_label_and_tooltip(
         &status,
         &vulnerabilities,
         dep,
         version_info,
         file_type,
-        config,
-        document,
+        config.show_up_to_date,
+        update_label,
     )?;
 
     Some(InlayHint {
@@ -175,120 +165,8 @@ pub(crate) fn create_configured_inlay_hint(
     })
 }
 
-/// Pick the highest stable release in each lane. The major lane stops at the
-/// next published major, even when the latest tag is several majors ahead.
-fn npm_version_targets(
-    current: &str,
-    latest: &str,
-    versions: &[String],
-) -> Option<Vec<(&'static str, semver::Version)>> {
-    use semver::Version;
-
-    let spec = npm_spec_range(current).trim();
-    let base = spec.strip_prefix(['^', '~', '=']).unwrap_or(spec).trim();
-    let current = Version::parse(base).ok()?;
-    let latest = Version::parse(latest).ok()?;
-    if !latest.pre.is_empty() || !latest.cmp_precedence(&current).is_gt() {
-        return None;
-    }
-
-    let mut major: Option<Version> = None;
-    let mut minor = None;
-    let mut patch = None;
-    for version in versions.iter().filter_map(|s| Version::parse(s).ok()) {
-        if !version.pre.is_empty()
-            || !version.cmp_precedence(&current).is_gt()
-            || version.cmp_precedence(&latest).is_gt()
-        {
-            continue;
-        }
-        if version.major > current.major {
-            if major.as_ref().is_none_or(|next| {
-                version.major < next.major || (version.major == next.major && version > *next)
-            }) {
-                major = Some(version);
-            }
-        } else if version.minor > current.minor {
-            if minor.as_ref().is_none_or(|best| version > *best) {
-                minor = Some(version);
-            }
-        } else if version.patch > current.patch && patch.as_ref().is_none_or(|best| version > *best)
-        {
-            patch = Some(version);
-        }
-    }
-
-    let mut targets = vec![("latest", latest.clone())];
-    for (name, target) in [("major", major), ("minor", minor), ("patch", patch)] {
-        if let Some(version) = target
-            && version.cmp_precedence(&latest).is_ne()
-        {
-            targets.push((name, version));
-        }
-    }
-    Some(targets)
-}
-
-pub(crate) const UPDATE_NPM: &str = "depsy/updateNpmVersion";
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct NpmUpdate {
-    pub document: VersionedTextDocumentIdentifier,
-    pub start: Position,
-    pub name: String,
-    pub original: String,
-    pub target: String,
-}
-
 fn plain(text: &str) -> InlayHintLabel {
     InlayHintLabel::String(format!(" {text}"))
-}
-
-fn breakdown_label(
-    prefix: &str,
-    targets: Vec<(&str, semver::Version)>,
-    dep: &Dependency,
-    document: Option<&VersionedTextDocumentIdentifier>,
-) -> InlayHintLabel {
-    let mut parts = Vec::new();
-    for (index, (lane, version)) in targets.into_iter().enumerate() {
-        let separator = if index == 0 {
-            format!(" {prefix}")
-        } else {
-            " | ".into()
-        };
-        parts.push(InlayHintLabelPart {
-            value: separator,
-            tooltip: None,
-            location: None,
-            command: None,
-        });
-        let target = version.to_string();
-        let command = document.and_then(|document| {
-            let rendered = render_version_update(dep, &target, FileType::Npm)?;
-            let update = NpmUpdate {
-                document: document.clone(),
-                start: Position::new(dep.version_span.line, dep.version_span.line_start),
-                name: dep.name.clone(),
-                original: dep.version.clone(),
-                target,
-            };
-            Some(Command::new(
-                format!("Update {} to {rendered}", dep.name),
-                UPDATE_NPM.into(),
-                Some(vec![serde_json::to_value(update).ok()?]),
-            ))
-        });
-        parts.push(InlayHintLabelPart {
-            value: format!("↑ {lane} {version}"),
-            tooltip: command
-                .as_ref()
-                .map(|cmd| InlayHintLabelPartTooltip::String(cmd.title.clone())),
-            location: None,
-            command,
-        });
-    }
-    InlayHintLabel::LabelParts(parts)
 }
 
 /// Create label and tooltip based on version status and vulnerabilities
@@ -298,10 +176,13 @@ fn create_hint_label_and_tooltip(
     dep: &Dependency,
     version_info: Option<&VersionInfo>,
     file_type: FileType,
-    config: &InlayHintsConfig,
-    document: Option<&VersionedTextDocumentIdentifier>,
+    show_up_to_date: bool,
+    update_label: impl Fn(&str, &str) -> InlayHintLabel,
 ) -> Option<(InlayHintLabel, Option<String>)> {
     let is_deprecated = version_info.is_some_and(|info| info.deprecated);
+    if is_deprecated {
+        tracing::debug!("Package {} {} is deprecated", dep.name, dep.version);
+    }
     let dep_name = &*dep.name;
 
     // An npm alias of another package keeps the local hint unless OSV has
@@ -338,17 +219,6 @@ fn create_hint_label_and_tooltip(
 
     let dep_version = dep.effective_version();
     tracing::debug!("Not a local dependency: {dep_name} with version '{dep_version}'",);
-
-    let update_label = |prefix: &str, latest: &str| {
-        if config.show_version_breakdown
-            && file_type == FileType::Npm
-            && let Some(info) = version_info
-            && let Some(targets) = npm_version_targets(dep_version, latest, &info.versions)
-        {
-            return breakdown_label(prefix, targets, dep, document);
-        }
-        plain(&format!("{prefix}-> {latest}"))
-    };
 
     // Handle yanked versions (highest priority - critical issue)
     if let Some(info) = version_info
@@ -420,7 +290,7 @@ fn create_hint_label_and_tooltip(
 
     // No vulnerabilities - show version status
     match status {
-        VersionStatus::UpToDate if !config.show_up_to_date => None,
+        VersionStatus::UpToDate if !show_up_to_date => None,
         VersionStatus::UpToDate => Some((plain("✓"), Some("Up to date".to_string()))),
         VersionStatus::UpdateAvailable(latest) => {
             let label = update_label("", latest);
@@ -886,8 +756,15 @@ mod tests {
         file_type: FileType,
         deprecated: DeprecatedFilter<'_>,
     ) -> InlayHint {
-        super::create_inlay_hint(dep, version_info, file_type, deprecated, true)
-            .expect("show_up_to_date = true always produces a hint")
+        super::create_inlay_hint(
+            dep,
+            version_info,
+            file_type,
+            deprecated,
+            &InlayHintsConfig::default(),
+            None,
+        )
+        .expect("show_up_to_date = true always produces a hint")
     }
 
     fn make_test_dep(name: &str, version: &str) -> Dependency {
@@ -1248,18 +1125,18 @@ mod tests {
     }
 
     fn npm_version_breakdown(current: &str, latest: &str, versions: &[String]) -> Option<String> {
-        let targets = npm_version_targets(current, latest, versions)?;
-        let dep = make_test_dep_with_resolved("pkg", current, current);
-        let InlayHintLabel::LabelParts(parts) = breakdown_label("", targets, &dep, None) else {
-            panic!()
+        let dep = make_test_dep("pkg", current);
+        let info = VersionInfo {
+            versions: versions.to_vec(),
+            ..Default::default()
         };
+        let targets = npm_version_targets(&npm_update_base(&dep)?, latest, &info)?;
         Some(
-            parts
+            targets
                 .into_iter()
-                .map(|part| part.value)
-                .collect::<String>()
-                .trim()
-                .to_owned(),
+                .map(|(kind, version)| format!("↑ {kind} {version}"))
+                .collect::<Vec<_>>()
+                .join(" | "),
         )
     }
 
@@ -1280,6 +1157,20 @@ mod tests {
         assert!(npm_version_breakdown("0.1.2", "1.0.0-rc.1", &versions).is_none());
     }
 
+    fn npm_breakdown_config() -> InlayHintsConfig {
+        InlayHintsConfig {
+            show_version_breakdown: true,
+            ..Default::default()
+        }
+    }
+
+    fn npm_document() -> VersionedTextDocumentIdentifier {
+        VersionedTextDocumentIdentifier::new(
+            tower_lsp::lsp_types::Url::parse("file:///example/package.json").unwrap(),
+            1,
+        )
+    }
+
     #[test]
     fn breakdown_is_opt_in_for_npm_and_preserves_warnings() {
         let dep = make_test_dep_with_resolved("pkg", "^1.0.0", "1.2.0");
@@ -1288,14 +1179,15 @@ mod tests {
             deprecated: true,
             ..make_version_info("2.0.0")
         };
-        let label = |file_type, config: &InlayHintsConfig| {
-            let hint = create_configured_inlay_hint(
+        let document = npm_document();
+        let label = |info, file_type, config: &InlayHintsConfig, document| {
+            let hint = super::create_inlay_hint(
                 &dep,
-                Some(&info),
+                Some(info),
                 file_type,
                 DeprecatedFilter::default(),
                 config,
-                None,
+                document,
             )
             .unwrap();
             match hint.label {
@@ -1303,16 +1195,161 @@ mod tests {
                 InlayHintLabel::LabelParts(parts) => parts.into_iter().map(|p| p.value).collect(),
             }
         };
-        let enabled = serde_json::from_str(r#"{"show_version_breakdown": true}"#).unwrap();
+        let enabled = npm_breakdown_config();
         assert_eq!(
-            label(FileType::Npm, &enabled),
+            label(&info, FileType::Npm, &enabled, Some(&document)),
             " ⚠ Deprecated ↑ latest 2.0.0 | ↑ patch 1.2.1"
         );
-        assert_eq!(label(FileType::Cargo, &enabled), " ⚠ Deprecated -> 2.0.0");
         assert_eq!(
-            label(FileType::Npm, &Default::default()),
+            label(&info, FileType::Cargo, &enabled, Some(&document)),
             " ⚠ Deprecated -> 2.0.0"
         );
+        assert_eq!(
+            label(&info, FileType::Npm, &Default::default(), Some(&document)),
+            " ⚠ Deprecated -> 2.0.0"
+        );
+        assert_eq!(
+            label(&info, FileType::Npm, &enabled, None),
+            " ⚠ Deprecated -> 2.0.0"
+        );
+
+        let vulnerable = VersionInfo {
+            deprecated: false,
+            vulnerabilities: vec![Vulnerability {
+                id: "TEST-1".into(),
+                severity: VulnerabilitySeverity::High,
+                description: "Test advisory".into(),
+                url: None,
+                unmaintained: false,
+            }],
+            ..info.clone()
+        };
+        assert_eq!(
+            label(&vulnerable, FileType::Npm, &enabled, Some(&document)),
+            " ⚠ 1 vuln ↑ latest 2.0.0 | ↑ patch 1.2.1"
+        );
+    }
+
+    #[test]
+    fn breakdown_ignores_a_stale_lockfile_after_manifest_update() {
+        let dep = make_test_dep_with_resolved("pkg", "^2.8.1", "1.2.3");
+        let info = VersionInfo {
+            latest: Some("3.0.0".into()),
+            versions: ["1.9.0", "2.8.2", "3.0.0"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let hint = super::create_inlay_hint(
+            &dep,
+            Some(&info),
+            FileType::Npm,
+            DeprecatedFilter::default(),
+            &npm_breakdown_config(),
+            Some(&npm_document()),
+        )
+        .unwrap();
+        let InlayHintLabel::LabelParts(parts) = hint.label else {
+            panic!("expected clickable version labels");
+        };
+        let commands: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part.command.as_ref())
+            .collect();
+        assert_eq!(
+            commands
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Update pkg to ^3.0.0", "Update pkg to ^2.8.2"]
+        );
+    }
+
+    #[test]
+    fn breakdown_stabilizes_prereleases_and_skips_deprecated_targets() {
+        let dep = make_test_dep("pkg", "~2.0.0-rc.1");
+        let info = VersionInfo {
+            latest: Some("3.0.0".into()),
+            versions: ["2.0.0", "2.0.1", "2.0.2", "3.0.0"]
+                .map(String::from)
+                .to_vec(),
+            deprecated_versions: vec!["2.0.1".into(), "2.0.2".into()],
+            ..Default::default()
+        };
+        let hint = super::create_inlay_hint(
+            &dep,
+            Some(&info),
+            FileType::Npm,
+            DeprecatedFilter::default(),
+            &npm_breakdown_config(),
+            Some(&npm_document()),
+        )
+        .unwrap();
+        let InlayHintLabel::LabelParts(parts) = hint.label else {
+            panic!("expected clickable version labels");
+        };
+        assert_eq!(
+            parts.into_iter().map(|p| p.value).collect::<String>(),
+            " ↑ latest 3.0.0 | ↑ patch 2.0.0"
+        );
+        let mut info = info;
+        info.deprecated_versions.push("3.0.0".into());
+        let targets = npm_version_targets(&npm_update_base(&dep).unwrap(), "3.0.0", &info).unwrap();
+        assert_eq!(targets, vec![("patch", semver::Version::new(2, 0, 0))]);
+    }
+
+    #[test]
+    fn breakdown_commands_only_change_renderable_ranges() {
+        let dep = make_test_dep_with_resolved("pkg", "^1", "1.2.0");
+        let info = VersionInfo {
+            latest: Some("2.0.0".into()),
+            versions: vec!["1.2.1".into(), "2.0.0".into()],
+            ..Default::default()
+        };
+        let hint = |dep: &Dependency| {
+            super::create_inlay_hint(
+                dep,
+                Some(&info),
+                FileType::Npm,
+                DeprecatedFilter::default(),
+                &npm_breakdown_config(),
+                Some(&npm_document()),
+            )
+            .unwrap()
+        };
+        let InlayHintLabel::LabelParts(parts) = hint(&dep).label else {
+            panic!("expected a mix of plain and clickable labels");
+        };
+        assert_eq!(parts[1].command.as_ref().unwrap().title, "Update pkg to ^2");
+        assert_eq!(parts[3].value, "↑ patch 1.2.1");
+        assert!(parts[3].command.is_none() && parts[3].tooltip.is_none());
+
+        let mut catalog = make_test_dep_with_resolved("pkg", "catalog:", "1.2.0");
+        catalog.catalog_spec = Some("^1".into());
+        for dep in [
+            catalog,
+            make_test_dep_with_resolved("pkg", ">=1.2.0 <2.0.0", "1.2.0"),
+        ] {
+            assert!(
+                matches!(hint(&dep).label, InlayHintLabel::String(ref label) if label == " -> 2.0.0")
+            );
+        }
+    }
+
+    #[test]
+    fn npm_breakdown_base_agrees_with_manifest_operators() {
+        for (spec, locked, expected) in [
+            ("1.2.0", "1.8.0", "1.2.0"),
+            ("1.2", "1.8.0", "1.2.0"),
+            ("^1.2", "1.8.0", "1.8.0"),
+            (">=1.2.3", "1.0.0", "1.2.3"),
+            (">=1.2.3", "1.8.0", "1.8.0"),
+        ] {
+            let dep = make_test_dep_with_resolved("pkg", spec, locked);
+            assert_eq!(
+                npm_update_base(&dep).unwrap().to_string(),
+                expected,
+                "{spec}"
+            );
+        }
     }
 
     #[test]
@@ -2305,7 +2342,11 @@ mod tests {
                 Some(&up_to_date_info),
                 FileType::Cargo,
                 DeprecatedFilter::default(),
-                false,
+                &InlayHintsConfig {
+                    show_up_to_date: false,
+                    ..Default::default()
+                },
+                None,
             )
             .is_none()
         );
@@ -2316,7 +2357,8 @@ mod tests {
                     Some(&up_to_date_info),
                     FileType::Cargo,
                     DeprecatedFilter::default(),
-                    true,
+                    &InlayHintsConfig::default(),
+                    None,
                 )
                 .unwrap()
             ),
@@ -2332,7 +2374,11 @@ mod tests {
                     Some(&up_to_date_info),
                     FileType::Cargo,
                     DeprecatedFilter::default(),
-                    false,
+                    &InlayHintsConfig {
+                        show_up_to_date: false,
+                        ..Default::default()
+                    },
+                    None,
                 )
                 .unwrap()
             ),
@@ -2347,7 +2393,11 @@ mod tests {
                     None,
                     FileType::Cargo,
                     DeprecatedFilter::default(),
-                    false,
+                    &InlayHintsConfig {
+                        show_up_to_date: false,
+                        ..Default::default()
+                    },
+                    None,
                 )
                 .unwrap()
             ),
@@ -2363,7 +2413,11 @@ mod tests {
                     None,
                     FileType::Cargo,
                     DeprecatedFilter::default(),
-                    false,
+                    &InlayHintsConfig {
+                        show_up_to_date: false,
+                        ..Default::default()
+                    },
+                    None,
                 )
                 .unwrap()
             ),
@@ -2392,7 +2446,11 @@ mod tests {
             Some(&vulnerable_info),
             FileType::Cargo,
             DeprecatedFilter::default(),
-            false,
+            &InlayHintsConfig {
+                show_up_to_date: false,
+                ..Default::default()
+            },
+            None,
         )
         .expect("vulnerable package on latest version must stay visible");
         assert_eq!(label_of(vuln_hint), "⚠ 1 vuln");
@@ -2408,7 +2466,11 @@ mod tests {
             Some(&yanked_info),
             FileType::Cargo,
             DeprecatedFilter::default(),
-            false,
+            &InlayHintsConfig {
+                show_up_to_date: false,
+                ..Default::default()
+            },
+            None,
         )
         .expect("yanked package on latest version must stay visible");
         assert_eq!(label_of(yanked_hint), "⊘ Yanked");
@@ -2424,7 +2486,11 @@ mod tests {
             Some(&deprecated_info),
             FileType::Cargo,
             DeprecatedFilter::default(),
-            false,
+            &InlayHintsConfig {
+                show_up_to_date: false,
+                ..Default::default()
+            },
+            None,
         )
         .expect("deprecated package on latest version must stay visible");
         assert_eq!(label_of(deprecated_hint), "⚠ Deprecated");
@@ -2440,7 +2506,11 @@ mod tests {
                 Some(&deprecated_info),
                 FileType::Cargo,
                 hidden_deprecated.hints(),
-                false,
+                &InlayHintsConfig {
+                    show_up_to_date: false,
+                    ..Default::default()
+                },
+                None,
             )
             .is_none()
         );

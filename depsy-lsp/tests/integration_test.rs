@@ -202,7 +202,8 @@ fn test_inlay_hint_generation() {
         Some(&info_up_to_date),
         FileType::Cargo,
         DeprecatedFilter::default(),
-        true,
+        &depsy_lsp::config::InlayHintsConfig::default(),
+        None,
     )
     .unwrap();
     match hint.label {
@@ -245,7 +246,8 @@ fn test_inlay_hint_generation() {
         Some(&info_outdated),
         FileType::Cargo,
         DeprecatedFilter::default(),
-        true,
+        &depsy_lsp::config::InlayHintsConfig::default(),
+        None,
     )
     .unwrap();
     match hint.label {
@@ -262,7 +264,8 @@ fn test_inlay_hint_generation() {
         None,
         FileType::Cargo,
         DeprecatedFilter::default(),
-        true,
+        &depsy_lsp::config::InlayHintsConfig::default(),
+        None,
     )
     .unwrap();
     match hint.label {

@@ -4,8 +4,8 @@
 //! point. For each non-ignored dependency it pushes LSP
 //! [`tower_lsp::lsp_types::Diagnostic`] entries chosen as follows:
 //!
-//! - **Local / path dependency** — a single informational `→ Local` hint;
-//!   no further diagnostics are emitted for the entry.
+//! - **Local / path dependency** — a summary of eligible transitive
+//!   vulnerabilities, or an informational `→ Local` hint when none are reported.
 //! - **Registry dependency** — an optional **outdated** hint
 //!   (`Update available: X → Y`) plus, when applicable, exactly one of the
 //!   higher-severity diagnostics below, picked in this priority order:
@@ -14,6 +14,9 @@
 //!   2. **Deprecated package** — warning with optional homepage / repository links,
 //!      unless [`crate::config::DeprecatedConfig`] hides it for that package.
 //!   3. **Vulnerability summary** — error/warning/hint depending on max severity.
+//!
+//! Setting `security.show_diagnostics` to `false` suppresses direct and
+//! transitive vulnerability summaries for all dependencies.
 //!
 //! Helper function
 //! [`crate::providers::diagnostics::build_transitive_summary_message`] is
@@ -44,12 +47,12 @@ pub struct VulnSources<'a> {
     pub transitive: &'a hashbrown::HashMap<String, Vec<TransitiveVuln>>,
 }
 
-/// Per-package rules from the user configuration.
+/// Diagnostic display settings and package filters from the user configuration.
 #[derive(Clone, Copy, Default)]
 pub struct PackageFilters<'a> {
     /// First-line presentation for dependency warnings.
     pub inline_mode: InlineMode,
-    /// Whether to suppress direct and transitive vulnerability diagnostics.
+    /// Suppress direct and transitive vulnerability diagnostics for all packages.
     pub hide_vulnerabilities: bool,
     /// Package names (wildcards supported) that should be skipped.
     pub ignored: &'a [String],
@@ -69,17 +72,18 @@ pub struct PackageFilters<'a> {
 /// - `dependencies` — all dependencies parsed from the current manifest.
 /// - `cache` — read-only cache handle used to look up version metadata.
 /// - `cache_key_fn` — maps a package name to its cache key.
-/// - `min_severity` — when `Some`, vulnerability diagnostics are suppressed
-///   unless at least one vulnerability meets the threshold.
+/// - `min_severity` — when `Some`, exclude findings below this
+///   threshold from vulnerability diagnostics.
 /// - `file_type` — selects the OSV ecosystem used to look up `vulns.osv_results`,
 ///   and formats registry names in yanked-version messages.
 /// - `vulns` — direct and transitive vulnerability data, see [`VulnSources`].
-/// - `filters` — ignored packages, accepted deprecations and warning display, see [`PackageFilters`].
+/// - `filters` — package exclusions, deprecation rules and diagnostic display
+///   settings, including vulnerability visibility. See [`PackageFilters`].
 ///
 /// # Returns
 ///
-/// A [`Vec<Diagnostic>`] in the same order as `dependencies`, with at most
-/// one entry per dependency.
+/// A [`Vec<Diagnostic>`] in dependency order. A registry dependency can
+/// contribute an outdated hint and one higher-priority diagnostic.
 pub async fn create_diagnostics(
     dependencies: &[Dependency],
     cache: &impl ReadCache,
@@ -199,8 +203,9 @@ pub async fn create_diagnostics(
 
 /// Lists the transitive findings of `dep` that the user's filters let through.
 ///
-/// Drops an unmaintained advisory on a package whose deprecation is hidden, and
-/// any finding below `min_severity`.
+/// Returns an empty list when vulnerability diagnostics are disabled. Otherwise,
+/// excludes findings below `min_severity` and unmaintained advisories for
+/// packages whose deprecation is hidden.
 fn reported_transitive_vulns<'a>(
     dep: &Dependency,
     vulns: &VulnSources<'a>,

@@ -243,7 +243,8 @@ Configure Depsy in your Zed `settings.json`:
           "show_up_to_date": true
         },
         "diagnostics": {
-          "enabled": true
+          "enabled": true,
+          "inline": "full"
         },
         "cache": {
           "ttl_secs": 3600
@@ -274,6 +275,7 @@ Configure Depsy in your Zed `settings.json`:
 | `inlay_hints.show_up_to_date` | bool | `true` | Show hints for up-to-date packages |
 | `inlay_hints.show_version_breakdown` | bool | `false` | Show distinct major, minor and patch targets alongside latest for npm |
 | `diagnostics.enabled` | bool | `true` | Enable/disable diagnostics |
+| `diagnostics.inline` | string | `"full"` | `full` keeps standard warnings, `compact` shortens inline diagnostics and omits repeated hint markers, and `off` hides inline warning text and warning markers |
 | `cache.ttl_secs` | number | `3600` | Version cache TTL in seconds (1 hour), clamped to 60–315360000 |
 | `cache.debounce_ms` | number | `200` | Debounce delay for file change notifications (ms) |
 | `ignore` | string[] | `[]` | Package names/patterns to ignore |
@@ -286,7 +288,7 @@ Configure Depsy in your Zed `settings.json`:
 | `deprecated.show_diagnostics` | bool | `true` | Show the deprecated diagnostic |
 | `deprecated.allow` | string[] | `[]` | Package names/patterns whose deprecation is hidden on both surfaces; still checked for versions and other vulnerabilities |
 
-`allow` patterns match the declared name and, for an npm alias, the aliased package. A hidden deprecation also drops the RustSec "unmaintained" advisory that reported it, including when it comes from a transitive package. The inlay hint then falls back to the remaining vulnerabilities, then to the outdated or up-to-date status; the diagnostic shows the remaining vulnerabilities or the outdated warning, and nothing otherwise. Hover still lists the advisory, and the vulnerability report lists it for direct dependencies. Yanked versions are still flagged.
+`allow` patterns match the declared name and, for an npm alias, the aliased package. A hidden deprecation also drops the RustSec "unmaintained" advisory that reported it, including when it comes from a transitive package. The inlay hint then falls back to the remaining vulnerabilities, then to the outdated or up-to-date status; the diagnostic shows the remaining vulnerabilities or the outdated warning, and nothing otherwise. Hover still lists the advisory, and the vulnerability report lists it for direct dependencies. Yanked warnings follow the inline display mode. Their details remain in Project Diagnostics when diagnostics are enabled.
 
 ### Private Registries
 

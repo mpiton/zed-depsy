@@ -435,7 +435,7 @@ The five LSP feature providers are **plain functions** living in `depsy-lsp/src/
 |---|---|---|---|
 | **Inlay hints** | `inlay_hints.rs` | `fn create_inlay_hint(dep, version_info, file_type, deprecated, config, document) -> Option<InlayHint>` | `inlayHint` request, after `process_document` finishes. |
 | **Clickable npm updates** | `npm_updates.rs` | `build_edit(text, version, update)` | `depsy/updateNpmVersion` command, using the current editor snapshot. |
-| **Diagnostics** | `diagnostics.rs` | `async fn create_diagnostics(deps, cache, …, file_type, vulns: VulnSources, ignored) -> Vec<Diagnostic>` | After `process_document` and again after vulnerability fetch. |
+| **Diagnostics** | `diagnostics.rs` | `async fn create_diagnostics(deps, cache, …, file_type, vulns: VulnSources, options: DiagnosticOptions) -> Vec<Diagnostic>` | After `process_document` and again after vulnerability fetch. |
 | **Code actions** | `code_actions.rs` | `async fn create_code_actions(deps, cache, uri, range, file_type, …) -> Vec<CodeActionOrCommand>` | `codeAction` request. |
 | **Completions** | `completion.rs` | `async fn get_completions(deps, position, cache, …) -> Option<Vec<CompletionItem>>` | `completion` request when cursor is inside a version field. |
 | **Document links** | `document_links.rs` | `fn create_document_links(deps, file_type) -> Vec<DocumentLink>` | `documentLink` request. |

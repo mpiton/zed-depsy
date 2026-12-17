@@ -27,9 +27,10 @@ use tower_lsp::lsp_types::{
     InlayHint, InlayHintKind, InlayHintLabel, Position, VersionedTextDocumentIdentifier,
 };
 
-use crate::config::{DeprecatedFilter, InlayHintsConfig};
+use crate::config::{Config, DeprecatedFilter, InlayHintsConfig, InlineMode};
 use crate::file_types::FileType;
 use crate::parsers::npm_lock::npm_spec_range;
+use crate::providers::diagnostics::{DependencyWarning, DiagnosticOptions, dependency_warning};
 use crate::registries::{VersionInfo, VulnerabilitySeverity};
 use crate::utils::fmt_truncate_string;
 use crate::vulnerabilities::npm_alias_package;
@@ -160,13 +161,79 @@ pub fn create_inlay_hint(
         text_edits: None,
         tooltip: tooltip.map(tower_lsp::lsp_types::InlayHintTooltip::String),
         padding_left: Some(true),
-        padding_right: None,
+        padding_right: Some(true),
         data: None,
     })
 }
 
 fn plain(text: &str) -> InlayHintLabel {
     InlayHintLabel::String(format!(" {text}"))
+}
+
+pub(crate) fn create_hint_with_warning_mode(
+    dep: &Dependency,
+    mut info: Option<VersionInfo>,
+    file_type: FileType,
+    config: &Config,
+    document: Option<&VersionedTextDocumentIdentifier>,
+) -> Option<InlayHint> {
+    let removed_warning = info.as_mut().is_some_and(|info| {
+        let options = DiagnosticOptions::from_config(config);
+        // Only a published direct warning can duplicate a version hint.
+        // Transitive-only diagnostics have no direct marker to suppress here.
+        let published = if config.diagnostics.enabled && options.inline_mode == InlineMode::Compact
+        {
+            dependency_warning(dep, Some(info), file_type, &[], options)
+        } else {
+            None
+        };
+        suppress_warning_markers(dep, info, file_type, config, options, published)
+    });
+
+    let inlay_hints = InlayHintsConfig {
+        show_up_to_date: config.inlay_hints.show_up_to_date && !removed_warning,
+        ..config.inlay_hints.clone()
+    };
+    create_inlay_hint(
+        dep,
+        info.as_ref(),
+        file_type,
+        config.deprecated.hints(),
+        &inlay_hints,
+        document,
+    )
+}
+
+// Keep warning data used by hover and diagnostics intact. This only filters
+// the owned metadata for a single hint. A filtered warning must not become ✓.
+fn suppress_warning_markers(
+    dep: &Dependency,
+    info: &mut VersionInfo,
+    file_type: FileType,
+    config: &Config,
+    options: DiagnosticOptions<'_>,
+    published: Option<DependencyWarning>,
+) -> bool {
+    let hide_inline = options.inline_mode == InlineMode::Off;
+    let mut removed_warning = false;
+
+    if hide_inline || published == Some(DependencyWarning::Yanked) {
+        removed_warning |= info.is_version_yanked(dep.effective_version());
+        info.yanked_versions.clear();
+    }
+    let vulnerability_count = info.vulnerabilities.len();
+    if hide_inline || published == Some(DependencyWarning::Deprecated) {
+        removed_warning |= info.deprecated;
+        info.hide_deprecation();
+    }
+    if hide_inline || !config.security.show_in_hints {
+        info.vulnerabilities.clear();
+    } else if published == Some(DependencyWarning::Vulnerabilities) {
+        info.vulnerabilities
+            .retain(|v| !options.reports_direct(dep, file_type, v));
+    }
+
+    removed_warning || info.vulnerabilities.len() < vulnerability_count
 }
 
 /// Create label and tooltip based on version status and vulnerabilities
@@ -1094,8 +1161,9 @@ mod tests {
         );
 
         assert_eq!(hint.position.line, 5);
+        assert_eq!(hint.padding_right, Some(true));
         match hint.label {
-            InlayHintLabel::String(s) => assert!(s.contains("✓")),
+            InlayHintLabel::String(s) => assert_eq!(s, " ✓"),
             _ => panic!("Expected string label"),
         }
     }

@@ -52,7 +52,7 @@ Set `lsp.depsy.initialization_options.inlay_hints.show_version_breakdown` to `tr
 
 Depsy starts from the version declared in `package.json`. For a range, it uses the version from the lockfile when that version still satisfies the current range. It offers the stable `latest` tag, then the highest eligible release in the next available major, the current major, and the current minor. It skips duplicate targets, prereleases, deprecated releases and versions above `latest`.
 
-Click a version label with an update command to apply it to the open manifest. For example, clicking `patch 1.2.5` changes `^1.2.3` to `^1.2.5`. A target that leaves the range unchanged is informational. Catalog references and compound ranges keep the regular hint when Depsy cannot apply any of the targets. You can undo the edit. Depsy does not run the package manager or modify the lockfile. The code action menu still targets `latest`.
+Click a version label with an update command to apply it to the open manifest. For example, clicking `patch 1.2.5` changes `^1.2.3` to `^1.2.5`. A target that leaves the range unchanged is informational. Ranges with only an upper bound, such as `<2.0.0` or `<=2.0.0`, keep the regular hint. Catalog references and compound ranges also use the regular hint when Depsy cannot apply any target. You can undo the edit. Depsy does not run the package manager or modify the lockfile. The code action menu still targets `latest`.
 
 ### Vulnerabilities Detected
 
@@ -113,6 +113,14 @@ The package couldn't be found on the registry. Check the package name for typos.
   }
 }
 ```
+
+### Warning Markers and Inline Diagnostics
+
+Depsy's `diagnostics.inline` setting also controls warning markers in version hints.
+`full` keeps the standard markers. `compact` omits warnings that the diagnostic
+already reports. `off` hides the warning markers and keeps available version
+updates visible. A hidden warning on the latest version suppresses the `✓` hint.
+Hover over the dependency for warning details. See [Configuration]({% link configuration.md %}#diagnostics).
 
 ### Hide Up-to-Date Hints
 

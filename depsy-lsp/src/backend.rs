@@ -52,8 +52,8 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::cache::{HybridCache, ReadCache};
 use crate::config::{
-    Config, DEFAULT_MAVEN_REGISTRY_URL, DEFAULT_NPM_REGISTRY_URL, DeprecatedConfig,
-    RegistriesConfig, is_package_ignored,
+    Config, DEFAULT_MAVEN_REGISTRY_URL, DEFAULT_NPM_REGISTRY_URL, RegistriesConfig,
+    is_package_ignored,
 };
 use crate::document::DocumentState;
 use crate::file_types::{FileType, is_pnpm_workspace};
@@ -72,9 +72,9 @@ use crate::parsers::python::PythonParser;
 use crate::parsers::ruby::RubyParser;
 use crate::providers::code_actions::create_code_actions;
 use crate::providers::completion::{fmt_release_age, get_completions};
-use crate::providers::diagnostics::{PackageFilters, VulnSources, create_diagnostics};
+use crate::providers::diagnostics::{DiagnosticOptions, VulnSources, create_diagnostics};
 use crate::providers::document_links::create_document_links;
-use crate::providers::inlay_hints::create_inlay_hint;
+use crate::providers::inlay_hints::create_hint_with_warning_mode;
 use crate::providers::npm_updates::{NpmUpdate, UPDATE_NPM, build_edit};
 use crate::registries::cargo_sparse::CargoSparseRegistry;
 use crate::registries::crates_io::CratesIoRegistry;
@@ -591,21 +591,12 @@ impl ProcessingContext {
         }) else {
             return;
         };
-        let (diagnostics_enabled, severity_filter, deprecated) = self
+        let config = self
             .config
             .read()
-            .map(|c| {
-                (
-                    c.diagnostics.enabled,
-                    c.security
-                        .show_diagnostics
-                        .then(|| c.security.min_severity_level()),
-                    c.deprecated.clone(),
-                )
-            })
-            .unwrap_or((true, None, DeprecatedConfig::default()));
-        let ignored_packages = ignored_packages(&self.config);
-        if !diagnostics_enabled {
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !config.diagnostics.enabled {
             return;
         }
 
@@ -624,16 +615,12 @@ impl ProcessingContext {
                     .cloned()
                     .unwrap_or_else(|| cache_key_for(&registries, file_type, name, None))
             },
-            severity_filter,
             file_type,
             VulnSources {
                 osv_results: &self.vuln_cache,
                 transitive: &transitive,
             },
-            PackageFilters {
-                ignored: &ignored_packages,
-                deprecated: deprecated.diagnostics(),
-            },
+            DiagnosticOptions::from_config(&config),
         )
         .await;
 
@@ -2007,19 +1994,19 @@ impl LanguageServer for DepsyBackend {
         // Read config values and drop the guard immediately so it doesn't cross await points.
         // A poisoned lock still holds the configuration, so the hints and the ignore list
         // stay as configured.
-        let (inlay_hints, deprecated) = {
-            let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
-            if !config.inlay_hints.enabled {
-                return Ok(Some(vec![]));
-            }
-            (config.inlay_hints.clone(), config.deprecated.clone())
-        };
-        let ignored_packages = ignored_packages(&self.config);
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !config.inlay_hints.enabled {
+            return Ok(Some(vec![]));
+        }
 
         let uri = &params.text_document.uri;
 
         let document =
-            if inlay_hints.show_version_breakdown && uri.path().ends_with("/package.json") {
+            if config.inlay_hints.show_version_breakdown && uri.path().ends_with("/package.json") {
                 self.open_buffers.get(uri).map(|snapshot| {
                     VersionedTextDocumentIdentifier::new(uri.clone(), snapshot.version)
                 })
@@ -2041,7 +2028,7 @@ impl LanguageServer for DepsyBackend {
                     (params.range.start.line..=params.range.end.line)
                         .contains(&dep.version_span.line)
                 })
-                .filter(|dep| !crate::config::is_package_ignored(&dep.name, &ignored_packages))
+                .filter(|dep| !crate::config::is_package_ignored(&dep.name, &config.ignore))
                 .cloned()
                 .collect();
             (file_type, visible_deps)
@@ -2082,15 +2069,8 @@ impl LanguageServer for DepsyBackend {
         let hints: Vec<InlayHint> = visible_deps
             .into_iter()
             .zip(version_infos)
-            .filter_map(|(dep, version_info)| {
-                create_inlay_hint(
-                    &dep,
-                    version_info.as_ref(),
-                    file_type,
-                    deprecated.hints(),
-                    &inlay_hints,
-                    document.as_ref(),
-                )
+            .filter_map(|(dep, info)| {
+                create_hint_with_warning_mode(&dep, info, file_type, &config, document.as_ref())
             })
             .collect();
 
@@ -2702,13 +2682,12 @@ mod tests {
             deps,
             &version_cache,
             |name| FileType::Npm.cache_key(name),
-            None,
             FileType::Npm,
             VulnSources {
                 osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await
         .iter()
@@ -3742,13 +3721,282 @@ mod tests {
     }
 
     /// One high-severity advisory, as OSV would report it.
-    fn advisory(id: &str) -> Vulnerability {
+    pub(super) fn advisory(id: &str) -> Vulnerability {
         Vulnerability {
             id: id.to_string(),
             severity: VulnerabilitySeverity::High,
             description: "desc".to_string(),
             url: None,
             unmaintained: false,
+        }
+    }
+
+    async fn cache_hint_document(
+        backend: &DepsyBackend,
+        uri: &Url,
+        dep: &Dependency,
+        version_info: VersionInfo,
+        vulnerabilities: Vec<Vulnerability>,
+    ) {
+        let file_type = FileType::Cargo;
+        backend
+            .version_cache
+            .insert(file_type.cache_key(&dep.name), version_info)
+            .await;
+        backend.vuln_cache.insert(
+            VulnCacheKey::for_dependency(file_type.to_ecosystem(), dep),
+            crate::vulnerabilities::osv::QueryResult {
+                vulnerabilities,
+                deprecated: false,
+            },
+        );
+        backend.documents.insert(
+            uri.clone(),
+            DocumentState {
+                dependencies: vec![dep.clone()],
+                file_type,
+                lockfile_graph: None,
+                transitive_vulns_by_direct: Default::default(),
+            },
+        );
+    }
+
+    async fn single_hint_label(backend: &DepsyBackend, uri: &Url) -> Option<String> {
+        let hints = backend
+            .inlay_hint(InlayHintParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                range: Range::new(Position::new(0, 0), Position::new(1, 0)),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        match hints.as_slice() {
+            [] => None,
+            [hint] => {
+                let InlayHintLabel::String(label) = &hint.label else {
+                    panic!("expected a version hint");
+                };
+                assert_eq!(hint.padding_left, Some(true));
+                assert_eq!(hint.padding_right, Some(true));
+                Some(label.clone())
+            }
+            _ => panic!("expected at most one hint, got {hints:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_modes_keep_updates_and_hover_without_duplicate_warning_markers() {
+        use serde_json::json;
+
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        let uri = Url::parse("file:///hints/Cargo.toml").unwrap();
+        let dep = make_dep("example", "1.0.0", None);
+        cache_hint_document(
+            backend,
+            &uri,
+            &dep,
+            VersionInfo {
+                latest: Some("2.0.0".into()),
+                ..Default::default()
+            },
+            vec![
+                advisory("CVE-HIGH"),
+                Vulnerability {
+                    severity: VulnerabilitySeverity::Low,
+                    ..advisory("CVE-LOW")
+                },
+            ],
+        )
+        .await;
+        for (inline, enabled, show_in_hints, show_diagnostics, min_severity, expected) in [
+            ("full", true, true, true, "low", " ⚠ 2 vulns -> 2.0.0"),
+            ("full", true, false, true, "low", " -> 2.0.0"),
+            ("compact", true, true, true, "low", " -> 2.0.0"),
+            ("compact", true, true, true, "high", " ⚠ 1 vuln -> 2.0.0"),
+            (
+                "compact",
+                true,
+                true,
+                true,
+                "critical",
+                " ⚠ 2 vulns -> 2.0.0",
+            ),
+            ("compact", true, true, false, "low", " ⚠ 2 vulns -> 2.0.0"),
+            ("compact", false, true, true, "low", " ⚠ 2 vulns -> 2.0.0"),
+            ("compact", false, false, true, "low", " -> 2.0.0"),
+            ("off", true, true, true, "low", " -> 2.0.0"),
+        ] {
+            *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
+                "diagnostics": { "inline": inline, "enabled": enabled },
+                "security": {
+                    "show_in_hints": show_in_hints,
+                    "show_diagnostics": show_diagnostics,
+                    "min_severity": min_severity,
+                },
+            })));
+            assert_eq!(
+                single_hint_label(backend, &uri).await.as_deref(),
+                Some(expected)
+            );
+        }
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position: Position::new(dep.version_span.line, dep.version_span.line_start),
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected Markdown hover");
+        };
+        assert!(markup.value.contains("CVE-HIGH"), "{}", markup.value);
+        assert!(markup.value.contains("CVE-LOW"), "{}", markup.value);
+    }
+
+    #[tokio::test]
+    async fn deprecation_and_yanked_hints_keep_warnings_that_diagnostics_do_not_publish() {
+        use serde_json::json;
+
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        let uri = Url::parse("file:///hints/Cargo.toml").unwrap();
+        let dep = make_dep("example", "1.0.0", None);
+
+        for (
+            deprecated,
+            yanked,
+            vulnerable,
+            inline,
+            diagnostics,
+            deprecation_diagnostics,
+            expected,
+        ) in [
+            (true, false, false, "compact", true, true, " -> 2.0.0"),
+            (false, true, false, "compact", true, true, " -> 2.0.0"),
+            (
+                true,
+                false,
+                false,
+                "compact",
+                false,
+                true,
+                " ⚠ Deprecated -> 2.0.0",
+            ),
+            (
+                false,
+                true,
+                false,
+                "compact",
+                false,
+                true,
+                " ⊘ Yanked -> 2.0.0",
+            ),
+            (true, false, false, "off", true, true, " -> 2.0.0"),
+            (false, true, false, "off", true, true, " -> 2.0.0"),
+            (
+                true,
+                false,
+                false,
+                "compact",
+                true,
+                false,
+                " ⚠ Deprecated -> 2.0.0",
+            ),
+            (
+                true,
+                false,
+                true,
+                "compact",
+                true,
+                true,
+                " ⚠ 1 vuln -> 2.0.0",
+            ),
+            (
+                false,
+                true,
+                true,
+                "compact",
+                true,
+                true,
+                " ⚠ 1 vuln -> 2.0.0",
+            ),
+            (
+                true,
+                false,
+                true,
+                "compact",
+                true,
+                false,
+                " ⚠ Deprecated -> 2.0.0",
+            ),
+        ] {
+            *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
+                "diagnostics": { "inline": inline, "enabled": diagnostics },
+                "deprecated": { "show_diagnostics": deprecation_diagnostics },
+            })));
+            cache_hint_document(
+                backend,
+                &uri,
+                &dep,
+                VersionInfo {
+                    latest: Some("2.0.0".into()),
+                    deprecated,
+                    yanked_versions: yanked.then(|| dep.version.clone()).into_iter().collect(),
+                    ..Default::default()
+                },
+                vulnerable.then(|| advisory("CVE-1")).into_iter().collect(),
+            )
+            .await;
+            assert_eq!(
+                single_hint_label(backend, &uri).await.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_warnings_on_the_latest_version_do_not_become_checkmarks() {
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        let uri = Url::parse("file:///hints/Cargo.toml").unwrap();
+        let dep = make_dep("example", "1.0.0", None);
+        for (deprecated, yanked, vulnerable) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            cache_hint_document(
+                backend,
+                &uri,
+                &dep,
+                VersionInfo {
+                    latest: Some(dep.version.clone()),
+                    deprecated,
+                    yanked_versions: yanked.then(|| dep.version.clone()).into_iter().collect(),
+                    ..Default::default()
+                },
+                vulnerable.then(|| advisory("CVE-1")).into_iter().collect(),
+            )
+            .await;
+            let expected = (!(deprecated || yanked || vulnerable)).then_some(" ✓");
+            for mode in [
+                crate::config::InlineMode::Compact,
+                crate::config::InlineMode::Off,
+            ] {
+                backend.config.write().unwrap().diagnostics.inline = mode;
+                assert_eq!(
+                    single_hint_label(backend, &uri).await.as_deref(),
+                    expected,
+                    "{mode:?}"
+                );
+            }
         }
     }
 
@@ -4662,6 +4910,7 @@ my-fork = { git = "https://example.com/my-fork.git", registry = "corp" }
                 "capabilities": {"workspace": {"applyEdit": true}},
                 "initializationOptions": {
                     "inlay_hints": {"show_version_breakdown": true},
+                    "diagnostics": {"inline": "off"},
                     "advisory_cache": {"enabled": false},
                     "security": {"enabled": false}
                 }
@@ -4678,6 +4927,7 @@ my-fork = { git = "https://example.com/my-fork.git", registry = "corp" }
         let document = VersionedTextDocumentIdentifier::new(uri.clone(), 1);
         let info = VersionInfo {
             latest: Some("3.0.0".into()),
+            deprecated: true,
             versions: ["1.2.6", "1.4.0", "2.1.0", "3.0.0"]
                 .map(String::from)
                 .to_vec(),
@@ -4708,6 +4958,7 @@ my-fork = { git = "https://example.com/my-fork.git", registry = "corp" }
             let InlayHintLabel::LabelParts(parts) = hint.label else {
                 panic!("expected clickable version labels");
             };
+            assert_eq!(parts[0].value, " ", "off hides the warning marker");
             let commands: Vec<_> = parts.into_iter().filter_map(|p| p.command).collect();
             assert_eq!(commands.len(), 4);
             let command = commands.last().unwrap();

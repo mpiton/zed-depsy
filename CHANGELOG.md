@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Set `lsp.depsy.initialization_options.diagnostics.inline` to `full` (default)
+  for standard warnings, `compact` for short warnings without repeated hint
+  markers, or `off` to hide the inline warning text. The display modes preserve
+  hover details and Project Diagnostics. To show inline diagnostics, enable
+  `diagnostics.inline.enabled` in Zed.
+
+### Changed
+
+- Version hints now request right padding to separate them from trailing punctuation.
+
 ### Fixed
+
+- Setting `security.show_in_hints` to `false` hides vulnerability counts in
+  version hints. Setting `security.show_diagnostics` to `false` suppresses
+  direct and transitive vulnerability diagnostics. Both options apply in all
+  inline modes.
 
 - npm packages no longer show `? Unknown` when the registry returns a value
   that is not a string in the package `time` metadata, such as

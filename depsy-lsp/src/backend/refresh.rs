@@ -952,6 +952,77 @@ mod tests {
         assert!(label.contains("Deprecated"), "got {label}");
     }
 
+    #[tokio::test]
+    async fn publishes_vulnerability_details_in_compact_and_off_modes() {
+        use super::super::tests::advisory;
+        use crate::vulnerabilities::osv::QueryResult;
+
+        for (inline, show_diagnostics, first_line) in [
+            ("compact", true, Some("⚠ 1 vuln")),
+            ("off", true, Some("\u{200b}")),
+            ("compact", false, None),
+        ] {
+            let (service, mut observed) = observed_service_with(json!({
+                "advisory_cache": { "enabled": false },
+                "diagnostics": { "inline": inline },
+                "security": { "show_diagnostics": show_diagnostics },
+            }))
+            .await;
+            let backend = service.inner();
+            let dep = make_dep("example", "1.0.0", None);
+            backend
+                .version_cache
+                .insert(
+                    FileType::Npm.cache_key("example"),
+                    VersionInfo {
+                        latest: Some("2.0.0".into()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            backend.vuln_cache.insert(
+                VulnCacheKey::for_dependency(FileType::Npm.to_ecosystem(), &dep),
+                QueryResult {
+                    vulnerabilities: vec![advisory("CVE-1")],
+                    deprecated: false,
+                },
+            );
+            let uri = manifest_uri("vulnerability-display");
+            open_document(backend, &uri, vec![dep]);
+
+            backend
+                .create_processing_context()
+                .await
+                .publish_diagnostics(&uri)
+                .await;
+            let published = next_message(&mut observed, "textDocument/publishDiagnostics").await;
+            assert_eq!(published["uri"], uri.as_str());
+            let diagnostics = published["diagnostics"].as_array().unwrap();
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d["message"].as_str().is_some_and(|s| s.contains("2.0.0")))
+            );
+            let warning = diagnostics.iter().find(|d| {
+                d["code"]
+                    .as_str()
+                    .is_some_and(|code| code.ends_with("-vulns"))
+            });
+            assert_eq!(
+                warning.and_then(|d| d["message"].as_str()?.lines().next()),
+                first_line
+            );
+            if let Some(warning) = warning {
+                assert!(
+                    warning["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Direct: CVE-1")
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn package_fetched_elsewhere_republishes_the_documents_using_it() {
         // Given a document rendered while its package could not be fetched

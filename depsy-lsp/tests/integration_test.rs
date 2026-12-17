@@ -149,6 +149,7 @@ async fn test_cache_integration() {
         yanked_versions: vec![],
         release_dates: Default::default(),
         transitive_vulnerabilities: vec![],
+        deprecated_versions: Vec::new(),
     };
 
     cache

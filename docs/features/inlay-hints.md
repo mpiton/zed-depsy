@@ -108,7 +108,7 @@ Depsy's `diagnostics.inline` setting also controls warning markers in version hi
 `full` keeps the standard markers. `compact` omits warnings that the diagnostic
 already reports. `off` hides the warning markers and keeps available version
 updates visible. A hidden warning on the latest version suppresses the `✓` hint.
-Hover over the dependency for warning details.
+Hover over the dependency for warning details. See [Configuration]({% link configuration.md %}#diagnostics).
 
 ### Hide Up-to-Date Hints
 

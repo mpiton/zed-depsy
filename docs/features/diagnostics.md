@@ -64,7 +64,8 @@ ring = "0.16.20"
     "depsy": {
       "initialization_options": {
         "diagnostics": {
-          "enabled": true
+          "enabled": true,
+          "inline": "full"
         }
       }
     }
@@ -82,7 +83,7 @@ for vulnerabilities, deprecations and yanked versions. Enable Zed's
 - `compact` shows a short status or vulnerability count and omits duplicate warnings from version hints.
 - `off` hides the inline warning text and warning markers. Zed may still draw a small background mark.
 
-The full warning stays available on hover and in Project Diagnostics when its diagnostic is enabled.
+The full warning stays available on hover and in Project Diagnostics when its diagnostic is enabled. See [Configuration]({% link configuration.md %}#diagnostics) for all settings.
 
 ### Vulnerability Diagnostic Settings
 

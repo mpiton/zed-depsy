@@ -1603,7 +1603,19 @@ impl LanguageServer for DepsyBackend {
             .and_then(|opts| opts.pointer("/registries/npm/url"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|url| !url.trim().is_empty());
-        let mut config = Config::from_init_options(params.initialization_options);
+        let (mut config, valid_settings) =
+            match Config::try_from_init_options(params.initialization_options) {
+                Ok(config) => (config, true),
+                Err(_) => {
+                    tracing::warn!(
+                        "Invalid LSP initialization options. Skipping npm registry lookups"
+                    );
+                    // A reset may drop explicitly configured private registry routes.
+                    let mut config = Config::default();
+                    config.registries.npm.url = crate::auth::npmrc::BLOCKED.to_owned();
+                    (config, false)
+                }
+            };
         tracing::info!("Configuration: {config:?}");
         // Only use a local workspace root. Never search ancestor directories.
         #[allow(deprecated)]
@@ -1614,7 +1626,7 @@ impl LanguageServer for DepsyBackend {
                 .first()
                 .map(|folder| &folder.uri)
         });
-        if let Some(root) = root.and_then(|uri| uri.to_file_path().ok()) {
+        if valid_settings && let Some(root) = root.and_then(|uri| uri.to_file_path().ok()) {
             crate::auth::npmrc::apply_project(&root, &mut config.registries.npm, explicit_url)
                 .await;
         }
@@ -3233,6 +3245,41 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(".npmrc"));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_initialization_options_do_not_route_private_names_to_npmjs() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "registry=https://project.example/npm/",
+        )
+        .unwrap();
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        backend
+            .initialize(InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: Url::from_directory_path(root.path()).unwrap(),
+                    name: "project".into(),
+                }]),
+                initialization_options: Some(serde_json::json!({
+                    "registries": {"npm": {"url": "https://private.example/npm/"}},
+                    "security": {"enabled": "invalid"}
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let registries = configured_registries(&backend.config);
+        for name in ["private-package", "@private/package"] {
+            assert_eq!(registries.npm.url_for(name), crate::auth::npmrc::BLOCKED);
+            assert_ne!(
+                cache_key_for(&registries, FileType::Npm, name, None),
+                FileType::Npm.cache_key(name)
+            );
         }
     }
 

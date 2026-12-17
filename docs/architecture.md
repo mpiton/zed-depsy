@@ -482,7 +482,7 @@ Two safety properties enforced at registration:
 | Parser | Source | Status |
 |---|---|---|
 | `parse_credentials_content` | `~/.cargo/credentials.toml` (`[registries.<name>].token`) | Plain `pub fn`, ready to use; production file I/O integration pending. |
-| `parse_registries` | Workspace `.npmrc` | `apply_project` loads default and scoped HTTPS registry URLs at LSP startup. |
+| `parse_registries` | Workspace `.npmrc` | `apply_project` loads default and scoped HTTPS registry URLs at LSP startup. Explicit LSP settings take precedence. An unreadable, non-regular or oversized file (over 1 MiB) blocks automatic npm lookups. Invalid initialization options block npm registry lookups to keep dropped private routes from falling back to the public registry. |
 | `parse_token_from_content`, `extract_auth_token`, `resolve_env_var` | `.npmrc` | Token parsing and environment expansion remain test-only. |
 
 Both modules live under `depsy-lsp/src/auth/`. The parsers accept text so unit tests can exercise them independently of file I/O.

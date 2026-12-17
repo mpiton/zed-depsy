@@ -10,8 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The language server reads default and scoped npm registry URLs from the
-  workspace root `.npmrc` at startup. Explicit registry settings take
-  precedence. Authentication still uses the configured environment variables.
+  workspace root `.npmrc` at startup. Use literal HTTPS URLs and a regular UTF-8
+  file of at most 1 MiB. Invalid mappings skip lookups for the affected packages.
+  Depsy skips automatic lookups when it cannot read the file. Explicit registry
+  settings take precedence and supply authentication. Depsy ignores `.npmrc`
+  authentication entries and environment substitutions. Restart the language
+  server after editing the file.
 
 ## [2.2.1] - 2026-11-29
 

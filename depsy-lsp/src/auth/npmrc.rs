@@ -16,12 +16,31 @@ const MAX_NPMRC_BYTES: u64 = 1024 * 1024;
 /// would cause NpmRegistry to fall back to the default (possibly public) host.
 pub(crate) const BLOCKED: &str = "disabled:invalid-npmrc";
 
-fn registry_url(value: &str) -> Option<String> {
+// npm's INI parser treats ; and # as comments outside quotes unless escaped.
+fn registry_value(value: &str) -> Option<String> {
     let value = value.trim();
-    let value = ['"', '\'']
-        .iter()
-        .find_map(|&quote| value.strip_prefix(quote)?.strip_suffix(quote))
-        .unwrap_or(value);
+    if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+        let (url, rest) = value[1..].split_once(quote)?;
+        let rest = rest.trim_start();
+        return (rest.is_empty() || rest.starts_with(['#', ';'])).then(|| url.to_owned());
+    }
+
+    let mut url = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' | ';' => break,
+            '\\' if chars.peek().is_some_and(|&next| matches!(next, '#' | ';')) => {
+                url.extend(chars.next());
+            }
+            _ => url.push(c),
+        }
+    }
+    Some(url.trim_end().to_owned())
+}
+
+fn registry_url(value: &str) -> Option<String> {
+    let value = registry_value(value)?;
     if value.contains(['$', '\\']) || value.chars().any(char::is_whitespace) {
         return None;
     }
@@ -30,7 +49,7 @@ fn registry_url(value: &str) -> Option<String> {
     if authority.starts_with('/') {
         return None;
     }
-    let url = Url::parse(value).ok()?;
+    let url = Url::parse(&value).ok()?;
     if url.scheme() != "https"
         || url.host().is_none()
         || !url.username().is_empty()
@@ -63,7 +82,24 @@ fn parse_registries(text: &str) -> (Option<String>, HashMap<String, NpmScopedCon
         } else {
             continue;
         };
-        let value = value.split_once(['#', ';']).map_or(value, |(url, _)| url);
+        if let Some(scope) = scope {
+            let end = scope
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                .unwrap_or(scope.len());
+            if end != scope.len() {
+                tracing::warn!("Invalid .npmrc registry scope. Skipping lookups for this mapping");
+                if end > 0 {
+                    scoped.insert(
+                        scope[..end].to_owned(),
+                        NpmScopedConfig {
+                            url: BLOCKED.to_owned(),
+                            auth: None,
+                        },
+                    );
+                }
+                continue;
+            }
+        }
         let url = registry_url(value).unwrap_or_else(|| {
             tracing::warn!("Unsupported .npmrc registry. Skipping lookups for this mapping");
             BLOCKED.to_owned()
@@ -316,6 +352,46 @@ _authToken=ignored
         assert_eq!(scoped["tools"].url, "https://tools.example");
         assert_eq!(scoped["other"].url, "https://other.example/npm");
         assert!(scoped["tools"].auth.is_none());
+    }
+
+    #[test]
+    fn preserves_quoted_and_escaped_semicolons_and_strips_ini_comments() {
+        for (value, expected) in [
+            (
+                r#""https://packages.example/api;channel=stable/npm/" ; comment"#,
+                "https://packages.example/api;channel=stable/npm",
+            ),
+            (
+                r"https://packages.example/api\;channel=stable/npm/ # comment",
+                "https://packages.example/api;channel=stable/npm",
+            ),
+            (
+                "https://packages.example/npm/;comment",
+                "https://packages.example/npm",
+            ),
+            (r#""https://packages.example/npm/#fragment""#, BLOCKED),
+        ] {
+            let (default, _) = parse_registries(&format!("registry={value}"));
+            assert_eq!(default.as_deref(), Some(expected), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_scope_blocks_its_package_lookups_without_affecting_other_scopes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "@private/pkg:registry=https://private.example/\n@other-team:registry=https://other.example/",
+        ).unwrap();
+        let mut npm = NpmRegistryConfig::default();
+        apply_project(root.path(), &mut npm, false).await;
+        assert_eq!(npm.url_for("@private/pkg"), BLOCKED);
+        assert_eq!(npm.url_for("@private/other"), BLOCKED);
+        assert_eq!(npm.url_for("@other-team/pkg"), "https://other.example");
+        assert_eq!(
+            npm.url_for("react"),
+            crate::config::DEFAULT_NPM_REGISTRY_URL
+        );
     }
 
     #[test]

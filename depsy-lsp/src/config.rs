@@ -400,10 +400,16 @@ impl SecurityConfig {
 impl Config {
     /// Parse configuration from initialization options
     pub fn from_init_options(options: Option<serde_json::Value>) -> Self {
-        match options {
-            Some(value) => serde_json::from_value(value).unwrap_or_default(),
-            None => Self::default(),
-        }
+        Self::try_from_init_options(options).unwrap_or_default()
+    }
+
+    pub(crate) fn try_from_init_options(
+        options: Option<serde_json::Value>,
+    ) -> serde_json::Result<Self> {
+        Ok(options
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
     }
 }
 

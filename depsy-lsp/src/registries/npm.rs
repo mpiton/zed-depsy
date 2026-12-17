@@ -297,7 +297,7 @@ impl Registry for NpmRegistry {
         let registry_url = self.get_registry_url(package_name);
         anyhow::ensure!(
             registry_url != crate::auth::npmrc::BLOCKED,
-            "Cannot use the project .npmrc registry. Check its HTTPS URL"
+            "Cannot use this npm registry. Check the project .npmrc and LSP registry settings"
         );
         let url = format!("{registry_url}/{encoded_name}");
 

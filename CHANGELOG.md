@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- npm packages no longer show `? Unknown` when the registry returns a value
+  that is not a string in the package `time` metadata, such as
+  `"unpublished": null` from JFrog Artifactory
+  ([#455](https://github.com/mpiton/zed-depsy/pull/455)). Such values are
+  skipped, and the other release dates are kept.
+
 ## [2.2.1] - 2026-11-29
 
 ### Changed

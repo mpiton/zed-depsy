@@ -69,21 +69,29 @@ use serde::Deserialize;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
-use super::http_client::create_shared_client;
+use super::http_client::{create_project_npm_client, create_shared_client};
 use super::version_utils::is_prerelease_npm;
 use super::{Registry, VersionInfo};
 use crate::auth::fmt_redact_token;
-use crate::config::NpmRegistryConfig;
+use crate::config::{NpmRegistryConfig, NpmRoute, nonblank_url};
 use crate::registries::url_sanitizer::{sanitize_external_url, sanitize_repo_url};
+
+/// Maximum packument body from a registry chosen by project configuration.
+// Full npm metadata for packages with many prereleases can exceed 30 MiB.
+const MAX_PROJECT_PACKUMENT_BYTES: usize = 48 * 1024 * 1024;
 
 /// Client for the npm registry
 pub struct NpmRegistry {
     client: Arc<Client>,
-    base_url: String,
-    /// Scope to URL mapping for scoped packages (e.g., `"company"` -> <https://npm.company.com>)
-    scoped_registries: HashMap<String, String>,
-    /// Authentication headers per registry URL (URL prefix -> headers)
+    project_client: Option<Client>,
+    routes: NpmRegistryConfig,
+    /// Authentication headers keyed by explicitly configured HTTPS registry URL.
     auth_headers: HashMap<String, HeaderMap>,
+}
+
+fn auth_key(registry_url: &str) -> Option<String> {
+    let url = url::Url::parse(registry_url).ok()?;
+    (url.scheme() == "https").then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
 impl NpmRegistry {
@@ -101,88 +109,65 @@ impl NpmRegistry {
     /// let registry = NpmRegistry::with_client_and_config(client, &config);
     /// ```
     pub fn with_client_and_config(client: Arc<Client>, config: &NpmRegistryConfig) -> Self {
-        let base_url = if config.url.is_empty() {
-            "https://registry.npmjs.org".to_string()
+        let project_client = if config.project.has_urls() {
+            match create_project_npm_client() {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    tracing::warn!(%error, "Cannot build HTTP client for project npm registries");
+                    None
+                }
+            }
         } else {
-            config.url.clone()
+            None
         };
-
-        let mut scoped_registries: HashMap<String, String> = HashMap::new();
         let mut auth_headers: HashMap<String, HeaderMap> = HashMap::new();
 
         for (scope, cfg) in &config.scoped {
-            if cfg.url.is_empty() {
+            let Some(registry_url) = nonblank_url(&cfg.url) else {
+                // A token without an explicit URL must not be bound to a workspace-selected host.
                 continue;
-            }
-
-            // Normalize scope name: remove leading '@' and trim whitespace
-            let normalized_scope = scope.trim().strip_prefix('@').unwrap_or(scope.trim());
-            let url = config.scoped_url(normalized_scope).unwrap_or(&cfg.url);
-            scoped_registries.insert(normalized_scope.to_string(), url.to_string());
-
-            // Set up authentication if configured
-            if let Some(auth) = &cfg.auth {
-                // Security: Only attach auth tokens to HTTPS URLs to prevent credential leakage
-                if !cfg.url.starts_with("https://") {
-                    if auth.is_configured() {
-                        tracing::error!(
-                            "SECURITY: Refusing to attach auth token for npm scope @{} - \
-                             registry URL '{}' is not HTTPS. Tokens must only be sent over secure connections.",
-                            normalized_scope,
-                            cfg.url
-                        );
-                    }
-                    continue;
+            };
+            let Some(auth) = cfg.auth.as_ref().filter(|auth| auth.is_configured()) else {
+                continue;
+            };
+            let Some(key) = auth_key(registry_url) else {
+                tracing::warn!(
+                    scope,
+                    "npm authentication requires an explicit HTTPS registry URL"
+                );
+                continue;
+            };
+            if let Some(token) = auth.get_token() {
+                let mut headers = HeaderMap::new();
+                if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                    headers.insert(AUTHORIZATION, value);
+                    auth_headers.insert(key, headers);
+                    tracing::info!(scope, token = %fmt_redact_token(&token), "Configured npm authentication");
                 }
-
-                if let Some(token) = auth.get_token() {
-                    let mut headers = HeaderMap::new();
-                    let auth_value = format!("Bearer {token}");
-                    if let Ok(value) = HeaderValue::from_str(&auth_value) {
-                        headers.insert(AUTHORIZATION, value);
-                        auth_headers.insert(cfg.url.clone(), headers);
-                        tracing::info!(
-                            "Configured auth for npm scope @{normalized_scope} -> {} (token: {})",
-                            cfg.url,
-                            fmt_redact_token(&token)
-                        );
-                    }
-                } else if auth.is_configured() {
-                    tracing::warn!(
-                        "Auth configured for npm scope @{normalized_scope} but token not found in env var {}",
-                        auth.variable
-                    );
-                }
+            } else {
+                tracing::warn!(
+                    scope,
+                    variable = auth.variable,
+                    "npm registry token variable is unset"
+                );
             }
         }
 
         Self {
             client,
-            base_url,
-            scoped_registries,
+            project_client,
+            routes: config.clone(),
             auth_headers,
         }
     }
 
-    /// Get the registry URL for a package, considering scoped package routing.
-    ///
-    /// For scoped packages (@scope/package), checks if a custom registry is configured
-    /// for that scope. Falls back to the default base URL.
-    fn get_registry_url(&self, package_name: &str) -> &str {
-        if let Some(scope) = package_name.strip_prefix('@')
-            && let Some(scope_end) = scope.find('/')
-        {
-            let scope_name = &scope[..scope_end];
-            if let Some(url) = self.scoped_registries.get(scope_name) {
-                return url;
-            }
-        }
-        &self.base_url
+    /// Headers are shared only by requests to the same configured registry URL.
+    fn get_auth_headers(&self, registry_url: &str) -> Option<&HeaderMap> {
+        self.auth_headers.get(&auth_key(registry_url)?)
     }
 
-    /// Get authentication headers for a registry URL.
-    fn get_auth_headers(&self, registry_url: &str) -> Option<&HeaderMap> {
-        self.auth_headers.get(registry_url)
+    fn get_registry_url(&self, package_name: &str) -> NpmRoute<'_> {
+        self.routes.url_for(package_name)
     }
 }
 
@@ -197,12 +182,10 @@ impl Default for NpmRegistry {
     /// let registry = NpmRegistry::default();
     /// ```
     fn default() -> Self {
-        Self {
-            client: create_shared_client().expect("Failed to create HTTP client"),
-            base_url: "https://registry.npmjs.org".to_string(),
-            scoped_registries: HashMap::new(),
-            auth_headers: HashMap::new(),
-        }
+        Self::with_client_and_config(
+            create_shared_client().expect("Failed to create HTTP client"),
+            &NpmRegistryConfig::default(),
+        )
     }
 }
 
@@ -280,6 +263,25 @@ struct VersionMetadata {
     deprecated: Option<DeprecatedField>,
 }
 
+async fn read_project_packument(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<PackageResponse> {
+    const LIMIT_MESSAGE: &str = "Project npm registry response exceeds the metadata size limit";
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size <= limit as u64),
+        LIMIT_MESSAGE
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() <= limit - body.len(), LIMIT_MESSAGE);
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
 impl Registry for NpmRegistry {
     fn http_client(&self) -> Arc<Client> {
         Arc::clone(&self.client)
@@ -293,16 +295,21 @@ impl Registry for NpmRegistry {
             package_name.to_string()
         };
 
-        // Get the appropriate registry URL (may differ for scoped packages)
-        let registry_url = self.get_registry_url(package_name);
-        anyhow::ensure!(
-            registry_url != crate::auth::npmrc::BLOCKED,
-            "Cannot use this npm registry. Check the project .npmrc and LSP registry settings"
-        );
-        let url = format!("{registry_url}/{encoded_name}");
+        let route = self.get_registry_url(package_name);
+        let registry_url = route.url().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cannot use this npm registry. Check the project .npmrc and LSP registry settings"
+            )
+        })?;
+        let client = match route {
+            NpmRoute::Project(_) => self.project_client.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("Project npm registry HTTP client is unavailable")
+            })?,
+            _ => self.client.as_ref(),
+        };
+        let url = format!("{}/{encoded_name}", registry_url.trim_end_matches('/'));
 
-        // Build request with optional authentication
-        let mut request = self.client.get(&url);
+        let mut request = client.get(&url);
         if let Some(headers) = self.get_auth_headers(registry_url) {
             for (key, value) in headers.iter() {
                 request = request.header(key, value);
@@ -317,7 +324,11 @@ impl Registry for NpmRegistry {
             response.status()
         );
 
-        let pkg: PackageResponse = response.json().await?;
+        let pkg: PackageResponse = if matches!(route, NpmRoute::Project(_)) {
+            read_project_packument(response, MAX_PROJECT_PACKUMENT_BYTES).await?
+        } else {
+            response.json().await?
+        };
 
         // Get latest version from dist-tags
         let latest = pkg.dist_tags.as_ref().and_then(|t| t.latest.clone());
@@ -561,8 +572,11 @@ mod tests {
         let config = NpmRegistryConfig::default();
         let registry = NpmRegistry::with_client_and_config(client, &config);
 
-        assert_eq!(registry.base_url, "https://registry.npmjs.org");
-        assert!(registry.scoped_registries.is_empty());
+        assert_eq!(
+            registry.get_registry_url("express").url(),
+            Some("https://registry.npmjs.org")
+        );
+        assert_eq!(registry.get_registry_url("@other/pkg"), NpmRoute::BuiltIn);
     }
 
     #[test]
@@ -572,12 +586,16 @@ mod tests {
 
         let client = create_shared_client().unwrap();
         let config = NpmRegistryConfig {
-            url: "https://npm.company.com".to_string(),
+            url: Some("https://npm.company.com".to_string()),
             scoped: HashMap::new(),
+            ..Default::default()
         };
         let registry = NpmRegistry::with_client_and_config(client, &config);
 
-        assert_eq!(registry.base_url, "https://npm.company.com");
+        assert_eq!(
+            registry.get_registry_url("express"),
+            NpmRoute::Explicit("https://npm.company.com")
+        );
     }
 
     #[test]
@@ -602,30 +620,24 @@ mod tests {
             },
         );
         let config = NpmRegistryConfig {
-            url: "https://registry.npmjs.org".to_string(),
+            url: Some("https://registry.npmjs.org".to_string()),
             scoped,
+            ..Default::default()
         };
         let registry = NpmRegistry::with_client_and_config(client, &config);
 
-        assert_eq!(registry.base_url, "https://registry.npmjs.org");
-        assert_eq!(registry.scoped_registries.len(), 2);
         assert_eq!(
-            registry.scoped_registries.get("company"),
-            Some(&"https://npm.internal.company.com".to_string())
+            registry.get_registry_url("express").url(),
+            Some("https://registry.npmjs.org")
         );
-        assert_eq!(
-            registry.scoped_registries.get("github"),
-            Some(&"https://npm.pkg.github.com".to_string())
-        );
-
         // End-to-end: verify routing works for scoped packages
         assert_eq!(
-            registry.get_registry_url("@company/utils"),
-            "https://npm.internal.company.com"
+            registry.get_registry_url("@company/utils").url(),
+            Some("https://npm.internal.company.com")
         );
         assert_eq!(
-            registry.get_registry_url("@github/actions"),
-            "https://npm.pkg.github.com"
+            registry.get_registry_url("@github/actions").url(),
+            Some("https://npm.pkg.github.com")
         );
     }
 
@@ -640,14 +652,14 @@ mod tests {
 
         // Non-scoped package should use default
         assert_eq!(
-            registry.get_registry_url("express"),
-            "https://registry.npmjs.org"
+            registry.get_registry_url("express").url(),
+            Some("https://registry.npmjs.org")
         );
 
         // Scoped package without specific config should use default
         assert_eq!(
-            registry.get_registry_url("@types/node"),
-            "https://registry.npmjs.org"
+            registry.get_registry_url("@types/node").url(),
+            Some("https://registry.npmjs.org")
         );
     }
 
@@ -666,28 +678,96 @@ mod tests {
             },
         );
         let config = NpmRegistryConfig {
-            url: "https://registry.npmjs.org".to_string(),
+            url: Some("https://registry.npmjs.org".to_string()),
             scoped,
+            ..Default::default()
         };
         let registry = NpmRegistry::with_client_and_config(client, &config);
 
         // Scoped package with matching config should use scoped URL
         assert_eq!(
-            registry.get_registry_url("@company/utils"),
-            "https://npm.company.com"
+            registry.get_registry_url("@company/utils").url(),
+            Some("https://npm.company.com")
         );
 
         // Non-scoped package should use default
         assert_eq!(
-            registry.get_registry_url("express"),
-            "https://registry.npmjs.org"
+            registry.get_registry_url("express").url(),
+            Some("https://registry.npmjs.org")
         );
 
         // Scoped package without specific config should use default
         assert_eq!(
-            registry.get_registry_url("@types/node"),
-            "https://registry.npmjs.org"
+            registry.get_registry_url("@types/node").url(),
+            Some("https://registry.npmjs.org")
         );
+    }
+
+    #[test]
+    fn project_default_reuses_auth_for_the_same_explicit_registry_url() {
+        use crate::config::{NpmScopedConfig, ProjectNpmRegistries, ProjectNpmRoute};
+
+        let url = "https://packages.example/npm";
+        let config = NpmRegistryConfig {
+            scoped: HashMap::from([(
+                "tools".to_owned(),
+                NpmScopedConfig {
+                    url: format!("{url}/"),
+                    auth: None,
+                },
+            )]),
+            project: ProjectNpmRegistries {
+                default: Some(ProjectNpmRoute::Url(url.to_owned())),
+                scoped: HashMap::from([(
+                    "other".to_owned(),
+                    ProjectNpmRoute::Url("https://packages.example/other".to_owned()),
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut registry =
+            NpmRegistry::with_client_and_config(create_shared_client().unwrap(), &config);
+        // Model the header already loaded from an explicitly configured scoped token.
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer test-token"));
+        let explicit_url = registry.get_registry_url("@tools/demo").url().unwrap();
+        registry
+            .auth_headers
+            .insert(auth_key(explicit_url).unwrap(), headers);
+
+        let default = registry.get_registry_url("demo");
+        assert_eq!(default, NpmRoute::Project(url));
+        assert_eq!(
+            registry.get_auth_headers(default.url().unwrap()).unwrap()[AUTHORIZATION],
+            "Bearer test-token"
+        );
+        let other = registry.get_registry_url("@other/demo").url().unwrap();
+        assert!(registry.get_auth_headers(other).is_none());
+    }
+
+    #[tokio::test]
+    async fn project_packument_is_read_only_within_the_size_limit() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = r#"{"description":"test package"}"#;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+
+        let client = create_shared_client().unwrap();
+        let response = client.get(server.uri()).send().await.unwrap();
+        let package = read_project_packument(response, body.len()).await.unwrap();
+        assert_eq!(package.description.as_deref(), Some("test package"));
+
+        let response = client.get(server.uri()).send().await.unwrap();
+        let error = read_project_packument(response, body.len() - 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("metadata size limit"));
     }
 
     #[test]
@@ -720,16 +800,15 @@ mod tests {
         );
 
         let config = NpmRegistryConfig {
-            url: "https://registry.npmjs.org".to_string(),
+            url: Some("https://registry.npmjs.org".to_string()),
             scoped,
+            ..Default::default()
         };
         let registry = NpmRegistry::with_client_and_config(client, &config);
 
-        // Scoped registries should still be populated
-        assert_eq!(registry.scoped_registries.len(), 2);
         assert_eq!(
-            registry.scoped_registries.get("insecure"),
-            Some(&"http://insecure.registry.com".to_string())
+            registry.get_registry_url("@insecure/pkg"),
+            NpmRoute::Explicit("http://insecure.registry.com")
         );
 
         // But auth headers should NOT be attached for the HTTP URL

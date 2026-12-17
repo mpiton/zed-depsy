@@ -4,17 +4,12 @@
 use std::io;
 use std::path::Path;
 
-use hashbrown::HashMap;
 use tokio::io::AsyncReadExt;
 use url::Url;
 
-use crate::config::{NpmRegistryConfig, NpmScopedConfig};
+use crate::config::{NpmRegistryConfig, NpmRoute, ProjectNpmRegistries, ProjectNpmRoute};
 
 const MAX_NPMRC_BYTES: u64 = 1024 * 1024;
-
-/// Keep a broken private mapping distinct from an absent one. An empty URL
-/// would cause NpmRegistry to fall back to the default (possibly public) host.
-pub(crate) const BLOCKED: &str = "disabled:invalid-npmrc";
 
 // npm's INI parser treats ; and # as comments outside quotes unless escaped.
 fn registry_value(value: &str) -> Option<String> {
@@ -62,59 +57,88 @@ fn registry_url(value: &str) -> Option<String> {
     Some(url.as_str().trim_end_matches('/').to_owned())
 }
 
-fn parse_registries(text: &str) -> (Option<String>, HashMap<String, NpmScopedConfig>) {
-    let mut default = None;
-    let mut scoped = HashMap::new();
+fn valid_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&c))
+}
+
+fn parse_registries(text: &str) -> ProjectNpmRegistries {
+    let mut result = ProjectNpmRegistries::default();
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.starts_with(['#', ';']) {
             continue;
         }
         let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let Some(key) = registry_value(key) else {
+            // Recover only enough of an unterminated quoted key to recognize a
+            // registry declaration. The value in that line is still unusable.
+            let key = key.trim_start_matches(['\'', '"']);
+            if key.eq_ignore_ascii_case("registry") {
+                result.default = Some(ProjectNpmRoute::Blocked);
+            } else if key.starts_with('@') && key.to_ascii_lowercase().contains(":registry") {
+                result.block_unmapped_scopes = true;
+            }
+            continue;
+        };
         let key = key.trim();
         let scope = if key.eq_ignore_ascii_case("registry") {
             None
         } else if let Some((name, option)) = key.strip_prefix('@').and_then(|k| k.split_once(':'))
             && option.trim().eq_ignore_ascii_case("registry")
-            && !name.trim().is_empty()
         {
             Some(name.trim())
         } else {
             continue;
         };
-        if let Some(scope) = scope {
-            let end = scope
-                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-                .unwrap_or(scope.len());
-            if end != scope.len() {
-                tracing::warn!("Invalid .npmrc registry scope. Skipping lookups for this mapping");
-                if end > 0 {
-                    scoped.insert(
-                        scope[..end].to_owned(),
-                        NpmScopedConfig {
-                            url: BLOCKED.to_owned(),
-                            auth: None,
-                        },
-                    );
-                }
-                continue;
+
+        if let Some(scope) = scope
+            && !valid_scope(scope)
+        {
+            if let Some((name, _)) = scope.split_once('/')
+                && valid_scope(name)
+            {
+                tracing::warn!(scope = name, "Malformed .npmrc scope key");
+                // A package-specific typo must not replace a real scope mapping.
+                result
+                    .scoped
+                    .entry(name.to_owned())
+                    .or_insert(ProjectNpmRoute::Blocked);
+            } else {
+                tracing::warn!("Cannot identify .npmrc scope. Blocking unmapped scoped packages");
+                result.block_unmapped_scopes = true;
             }
+            continue;
         }
-        let url = registry_url(value).unwrap_or_else(|| {
-            tracing::warn!("Unsupported .npmrc registry. Skipping lookups for this mapping");
-            BLOCKED.to_owned()
-        });
-        if let Some(scope) = scope {
-            scoped.insert(scope.to_owned(), NpmScopedConfig { url, auth: None });
-        } else {
-            default = Some(url);
+
+        let route = registry_url(value).map_or_else(
+            || {
+                tracing::warn!(
+                    registry = scope.unwrap_or("default"),
+                    "Invalid .npmrc registry URL"
+                );
+                ProjectNpmRoute::Blocked
+            },
+            ProjectNpmRoute::Url,
+        );
+        match scope {
+            Some(scope) => {
+                result.scoped.insert(scope.to_owned(), route);
+            }
+            None => result.default = Some(route),
         }
     }
-    (default, scoped)
+    result
 }
 
-async fn read_project_file(path: &Path) -> io::Result<String> {
-    let meta = tokio::fs::symlink_metadata(path).await?;
+async fn read_project_file(path: &Path) -> io::Result<Option<String>> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     if !meta.is_file() || meta.len() > MAX_NPMRC_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -128,35 +152,37 @@ async fn read_project_file(path: &Path) -> io::Result<String> {
     if size as u64 > MAX_NPMRC_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 /// Apply workspace registry URLs before constructing the npm client and cache keys.
 /// Explicit LSP settings win independently for the default and each scope.
-pub(crate) async fn apply_project(root: &Path, config: &mut NpmRegistryConfig, explicit_url: bool) {
-    let content = match read_project_file(&root.join(".npmrc")).await {
-        Ok(content) => content,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+pub(crate) async fn apply_project(root: &Path, config: &mut NpmRegistryConfig) {
+    config.project = match read_project_file(&root.join(".npmrc")).await {
+        Ok(Some(content)) => parse_registries(&content),
+        Ok(None) => ProjectNpmRegistries::default(),
         Err(_) => {
             tracing::warn!(
-                "Cannot read project .npmrc as a regular UTF-8 file of at most 1 MiB. Skipping automatic npm lookups"
+                "Cannot read project .npmrc as a regular UTF-8 file of at most 1 MiB. Blocking automatic npm lookups"
             );
-            if !explicit_url {
-                config.url = BLOCKED.to_owned();
-            }
-            return;
+            ProjectNpmRegistries::unavailable()
         }
     };
-    let (default, mut automatic) = parse_registries(&content);
-    if !explicit_url && let Some(url) = default {
-        config.url = url;
+}
+
+pub(crate) fn log_default_route(config: &NpmRegistryConfig) {
+    match config.default_route() {
+        NpmRoute::BuiltIn => tracing::info!("Using the built-in default npm registry"),
+        NpmRoute::Explicit(_) => tracing::info!("Using the default npm registry from LSP settings"),
+        NpmRoute::Project(url) => {
+            let url = Url::parse(url).ok();
+            tracing::info!(
+                host = url.as_ref().and_then(Url::host_str),
+                "Using the default npm registry from project .npmrc"
+            );
+        }
+        NpmRoute::Blocked => tracing::warn!("Default npm registry lookups are blocked"),
     }
-    // Never redirect an explicitly configured authentication provider.
-    for key in config.scoped.keys() {
-        let key = key.trim();
-        automatic.remove(key.strip_prefix('@').unwrap_or(key));
-    }
-    config.scoped.extend(automatic);
 }
 
 #[cfg(test)]
@@ -294,8 +320,8 @@ _authToken=real_token
     fn test_parse_registry_url() {
         let content = "registry=https://npm.company.com";
         assert_eq!(
-            parse_registries(content).0,
-            Some("https://npm.company.com".to_string())
+            parse_registries(content).default,
+            Some(ProjectNpmRoute::Url("https://npm.company.com".into()))
         );
     }
 
@@ -308,8 +334,8 @@ _authToken=secret
 save-exact=true
 "#;
         assert_eq!(
-            parse_registries(content).0,
-            Some("https://private.registry.com".to_string())
+            parse_registries(content).default,
+            Some(ProjectNpmRoute::Url("https://private.registry.com".into()))
         );
     }
 
@@ -329,29 +355,51 @@ save-exact=true
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+    use crate::config::{AuthConfig, DEFAULT_NPM_REGISTRY_URL, NpmScopedConfig};
+
+    fn npmrc(text: &str) -> NpmRegistryConfig {
+        NpmRegistryConfig {
+            project: parse_registries(text),
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn reads_project_entries_and_ignores_auth() {
-        let (default, scoped) = parse_registries(
+    fn reads_quoted_and_mixed_case_project_keys_and_ignores_auth() {
+        let npm = npmrc(concat!(
+            "\u{feff}Registry=https://old.example/",
             r#"
 ; registry=https://ignored.example
-registry = https://old.example/
-registry = "https://packages.example/api/npm/all/" ; comment
-@tools:registry=https://packages.example/api/npm/tools/
+'registry' = "https://packages.example/api/npm/all/" ; comment
+"@tools:registry"=https://packages.example/api/npm/tools/
 @tools:registry = https://tools.example/ # last wins
-@other:registry='https://other.example/npm/'
+'@other:Registry'='https://other.example/npm/'
+@acme~labs:registry=https://legacy.example/
 _authToken=ignored
 //tools.example/:_authToken=ignored
-"#,
+"#
+        ));
+        assert_eq!(
+            npm.url_for("react"),
+            NpmRoute::Project("https://packages.example/api/npm/all")
         );
         assert_eq!(
-            default.as_deref(),
-            Some("https://packages.example/api/npm/all")
+            npm.url_for("@tools/pkg"),
+            NpmRoute::Project("https://tools.example")
         );
-        assert_eq!(scoped.len(), 2);
-        assert_eq!(scoped["tools"].url, "https://tools.example");
-        assert_eq!(scoped["other"].url, "https://other.example/npm");
-        assert!(scoped["tools"].auth.is_none());
+        assert_eq!(
+            npm.url_for("@other/pkg"),
+            NpmRoute::Project("https://other.example/npm")
+        );
+        assert_eq!(
+            npm.url_for("@acme~labs/pkg"),
+            NpmRoute::Project("https://legacy.example")
+        );
+        assert!(npm.scoped.is_empty());
+        assert_eq!(
+            npmrc("\u{feff}Registry=https://bom.example/").url_for("express"),
+            NpmRoute::Project("https://bom.example")
+        );
     }
 
     #[test]
@@ -359,39 +407,68 @@ _authToken=ignored
         for (value, expected) in [
             (
                 r#""https://packages.example/api;channel=stable/npm/" ; comment"#,
-                "https://packages.example/api;channel=stable/npm",
+                NpmRoute::Project("https://packages.example/api;channel=stable/npm"),
             ),
             (
                 r"https://packages.example/api\;channel=stable/npm/ # comment",
-                "https://packages.example/api;channel=stable/npm",
+                NpmRoute::Project("https://packages.example/api;channel=stable/npm"),
             ),
             (
                 "https://packages.example/npm/;comment",
-                "https://packages.example/npm",
+                NpmRoute::Project("https://packages.example/npm"),
             ),
-            (r#""https://packages.example/npm/#fragment""#, BLOCKED),
+            (
+                r#""https://packages.example/npm/#fragment""#,
+                NpmRoute::Blocked,
+            ),
         ] {
-            let (default, _) = parse_registries(&format!("registry={value}"));
-            assert_eq!(default.as_deref(), Some(expected), "{value}");
+            assert_eq!(
+                npmrc(&format!("registry={value}")).url_for("react"),
+                expected,
+                "{value}"
+            );
         }
     }
 
-    #[tokio::test]
-    async fn malformed_scope_blocks_its_package_lookups_without_affecting_other_scopes() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join(".npmrc"),
-            "@private/pkg:registry=https://private.example/\n@other-team:registry=https://other.example/",
-        ).unwrap();
-        let mut npm = NpmRegistryConfig::default();
-        apply_project(root.path(), &mut npm, false).await;
-        assert_eq!(npm.url_for("@private/pkg"), BLOCKED);
-        assert_eq!(npm.url_for("@private/other"), BLOCKED);
-        assert_eq!(npm.url_for("@other-team/pkg"), "https://other.example");
-        assert_eq!(
-            npm.url_for("react"),
-            crate::config::DEFAULT_NPM_REGISTRY_URL
-        );
+    #[test]
+    fn malformed_scope_blocks_the_identified_scope_without_overwriting_valid_routes() {
+        let invalid = "@acme~labs/package:registry=https://private.example/";
+        let valid = "@acme~labs:registry=https://legacy.example/";
+        let npm = npmrc(invalid);
+        assert_eq!(npm.url_for("@acme~labs/another"), NpmRoute::Blocked);
+        assert_eq!(npm.url_for("@acme/another"), NpmRoute::BuiltIn);
+        for text in [format!("{valid}\n{invalid}"), format!("{invalid}\n{valid}")] {
+            assert_eq!(
+                npmrc(&text).url_for("@acme~labs/pkg"),
+                NpmRoute::Project("https://legacy.example")
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_scope_blocks_only_unmapped_scoped_packages() {
+        let invalid = "@${SCOPE}:registry=https://private.example/";
+        let valid = "@tools:registry=https://tools.example/";
+        for text in [format!("{valid}\n{invalid}"), format!("{invalid}\n{valid}")] {
+            let mut npm = npmrc(&text);
+            npm.scoped.insert(
+                "@manual".into(),
+                NpmScopedConfig {
+                    url: "https://manual.example".into(),
+                    auth: None,
+                },
+            );
+            assert_eq!(npm.url_for("@unknown/pkg"), NpmRoute::Blocked);
+            assert_eq!(
+                npm.url_for("@tools/pkg"),
+                NpmRoute::Project("https://tools.example")
+            );
+            assert_eq!(
+                npm.url_for("@manual/pkg"),
+                NpmRoute::Explicit("https://manual.example")
+            );
+            assert_eq!(npm.url_for("react"), NpmRoute::BuiltIn);
+        }
     }
 
     #[test]
@@ -405,47 +482,70 @@ _authToken=ignored
             "https://example.org/?token=test",
             "file:///tmp",
             "https://example.org/${TOKEN}",
+            r#""https://a.example"#,
+            r#""https://a.example" junk"#,
         ] {
-            let (default, scoped) =
-                parse_registries(&format!("registry={value}\n@private:registry={value}"));
-            assert_eq!(default.as_deref(), Some(BLOCKED));
-            assert_eq!(scoped["private"].url, BLOCKED);
+            let npm = npmrc(&format!("registry={value}\n@private:registry={value}"));
+            assert_eq!(npm.url_for("react"), NpmRoute::Blocked, "{value}");
+            assert_eq!(npm.url_for("@private/pkg"), NpmRoute::Blocked, "{value}");
         }
+        assert_eq!(npmrc("registry").url_for("react"), NpmRoute::Blocked);
     }
 
     #[tokio::test]
     async fn manual_registry_overrides_are_independent_and_projects_are_isolated() {
         let root = tempfile::tempdir().unwrap();
         let mut npm = NpmRegistryConfig::default();
-        apply_project(root.path(), &mut npm, false).await;
-        assert_eq!(npm.url, crate::config::DEFAULT_NPM_REGISTRY_URL);
-        std::fs::write(
-            root.path().join(".npmrc"),
+        apply_project(root.path(), &mut npm).await;
+        assert_eq!(npm.url_for("react"), NpmRoute::BuiltIn);
+        std::fs::write(root.path().join(".npmrc"),
             "registry=https://project.example/\n@dev:registry=https://dev.example/\n@tools:registry=https://tools.example/",
         ).unwrap();
-        npm.url = "https://manual.example".into();
+        npm.url = Some("https://manual.example".into());
         npm.scoped.insert(
             "@dev".into(),
             NpmScopedConfig {
                 url: "https://manual-dev.example".into(),
-                auth: Some(crate::config::AuthConfig {
+                auth: Some(AuthConfig {
                     auth_type: "env".into(),
                     variable: "EXAMPLE_TOKEN".into(),
                 }),
             },
         );
-        apply_project(root.path(), &mut npm, true).await;
-        assert_eq!(npm.url_for("react"), "https://manual.example");
-        assert_eq!(npm.url_for("@dev/lib"), "https://manual-dev.example");
+        npm.scoped.insert(
+            "tools".into(),
+            NpmScopedConfig {
+                url: "  ".into(),
+                auth: None,
+            },
+        );
+        apply_project(root.path(), &mut npm).await;
+        assert_eq!(
+            npm.url_for("react"),
+            NpmRoute::Explicit("https://manual.example")
+        );
+        assert_eq!(
+            npm.url_for("@dev/lib"),
+            NpmRoute::Explicit("https://manual-dev.example")
+        );
         assert_eq!(
             npm.scoped["@dev"].auth.as_ref().unwrap().variable,
             "EXAMPLE_TOKEN"
         );
-        assert_eq!(npm.url_for("@tools/lib"), "https://tools.example");
+        assert_eq!(
+            npm.url_for("@tools/lib"),
+            NpmRoute::Project("https://tools.example")
+        );
         let mut project = NpmRegistryConfig::default();
-        apply_project(root.path(), &mut project, false).await;
-        assert_eq!(project.url_for("@unmapped/lib"), "https://project.example");
-        assert_eq!(project.url_for("@dev/lib"), "https://dev.example");
+        apply_project(root.path(), &mut project).await;
+        assert_eq!(
+            project.url_for("@unmapped/lib"),
+            NpmRoute::Project("https://project.example")
+        );
+        assert_eq!(
+            project.url_for("@dev/lib"),
+            NpmRoute::Project("https://dev.example")
+        );
     }
 
     #[tokio::test]
@@ -455,11 +555,30 @@ _authToken=ignored
         for content in [vec![0xff], vec![b'x'; MAX_NPMRC_BYTES as usize + 1]] {
             std::fs::write(&path, content).unwrap();
             let mut npm = NpmRegistryConfig::default();
-            apply_project(root.path(), &mut npm, false).await;
-            assert_eq!(npm.url_for("example"), BLOCKED);
-            npm.url = "https://manual.example".into();
-            apply_project(root.path(), &mut npm, true).await;
-            assert_eq!(npm.url_for("example"), "https://manual.example");
+            npm.scoped.insert(
+                "dev".into(),
+                NpmScopedConfig {
+                    url: "https://dev.example".into(),
+                    auth: None,
+                },
+            );
+            apply_project(root.path(), &mut npm).await;
+            assert_eq!(npm.url_for("example"), NpmRoute::Blocked);
+            assert_eq!(
+                npm.url_for("@dev/lib"),
+                NpmRoute::Explicit("https://dev.example")
+            );
+            npm.url = Some(DEFAULT_NPM_REGISTRY_URL.into());
+            apply_project(root.path(), &mut npm).await;
+            assert_eq!(
+                npm.url_for("example"),
+                NpmRoute::Explicit(DEFAULT_NPM_REGISTRY_URL)
+            );
+            assert_eq!(npm.url_for("@private/pkg"), NpmRoute::Blocked);
+            assert_eq!(
+                npm.url_for("@dev/lib"),
+                NpmRoute::Explicit("https://dev.example")
+            );
         }
     }
 
@@ -471,10 +590,10 @@ _authToken=ignored
         let path = parent.path().join(".npmrc");
         std::fs::write(&path, "registry=https://parent.example/").unwrap();
         let mut npm = NpmRegistryConfig::default();
-        apply_project(project.path(), &mut npm, false).await;
-        assert_eq!(npm.url, crate::config::DEFAULT_NPM_REGISTRY_URL);
+        apply_project(project.path(), &mut npm).await;
+        assert_eq!(npm.url_for("react"), NpmRoute::BuiltIn);
         std::os::unix::fs::symlink(path, project.path().join(".npmrc")).unwrap();
-        apply_project(project.path(), &mut npm, false).await;
-        assert_eq!(npm.url, BLOCKED);
+        apply_project(project.path(), &mut npm).await;
+        assert_eq!(npm.url_for("react"), NpmRoute::Blocked);
     }
 }

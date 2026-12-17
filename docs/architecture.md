@@ -294,7 +294,7 @@ There is no HTTP-level cache. Caching happens at the application layer (see [§7
 |---|---|---|
 | `crates_io.rs` | crates.io | Used for the canonical cargo registry. |
 | `cargo_sparse.rs` | Alternative cargo registries (sparse index) | Per-registry instances stored in `cargo_custom_registries: DashMap<String, Arc<…>>`. |
-| `npm.rs` | npm | At initialization the client and cache keys share the merged LSP and project `.npmrc` registry settings. |
+| `npm.rs` | npm | At initialization the HTTP client and cache keys use the same registry resolver for LSP settings and project `.npmrc` mappings. |
 | `pypi.rs` | PyPI | JSON API. |
 | `go_proxy.rs` | proxy.golang.org | Honours `GOPROXY` env. |
 | `packagist.rs` | Packagist (PHP) | |
@@ -482,7 +482,7 @@ Two safety properties enforced at registration:
 | Parser | Source | Status |
 |---|---|---|
 | `parse_credentials_content` | `~/.cargo/credentials.toml` (`[registries.<name>].token`) | Plain `pub fn`, ready to use; production file I/O integration pending. |
-| `parse_registries` | Workspace `.npmrc` | `apply_project` loads default and scoped HTTPS registry URLs at LSP startup. Explicit LSP settings take precedence. An unreadable, non-regular or oversized file (over 1 MiB) blocks automatic npm lookups. Invalid initialization options block npm registry lookups to keep dropped private routes from falling back to the public registry. |
+| `parse_registries` | Workspace `.npmrc` | `apply_project` loads default and scoped HTTPS registry URLs at LSP startup. Explicit LSP settings take precedence. An unreadable, non-regular or oversized file (over 1 MiB) blocks lookups that could depend on an unavailable project mapping. Project URLs use a same-origin HTTPS redirect policy and a 48 MiB metadata limit. Invalid initialization options block npm registry lookups to keep dropped private routes from falling back to the public registry. |
 | `parse_token_from_content`, `extract_auth_token`, `resolve_env_var` | `.npmrc` | Token parsing and environment expansion remain test-only. |
 
 Both modules live under `depsy-lsp/src/auth/`. The parsers accept text so unit tests can exercise them independently of file I/O.

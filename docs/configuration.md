@@ -264,17 +264,19 @@ registry = https://packages.example.org/npm/
 @tools:registry = https://packages.example.org/tools/
 ```
 
-Here `@tools/cli` uses the second registry and `react` uses the first. An explicit `registries.npm.url` overrides the project default. A `registries.npm.scoped` entry overrides just that scope, including its authentication settings. Other scopes still use their project mappings. If no default is specified, Depsy uses npmjs.org.
+Here `@tools/cli` uses the scoped registry and `react` uses the default. A non-blank `registries.npm.url` overrides the project default. Set it to `https://registry.npmjs.org` to use npmjs.org as the default even when the project declares a different registry. A non-blank `registries.npm.scoped.<scope>.url` overrides the corresponding project mapping. Other scopes retain their project mappings. If both default URL settings are absent, Depsy uses npmjs.org.
 
-Use a regular UTF-8 file of at most 1 MiB and literal HTTPS URLs. Depsy skips lookups for an invalid registry mapping to avoid falling back to another registry. If the file exists but cannot be read, only explicitly configured registries remain available.
+Use a regular UTF-8 file of at most 1 MiB and literal HTTPS URLs. Depsy skips lookups for invalid mappings. If a scope key is malformed and Depsy cannot identify the scope, it skips lookups for scoped packages with no specific mapping. If the file exists but cannot be read, explicitly mapped scopes and the explicit default for unscoped packages remain available. Registry URLs read from the workspace allow redirects only on the same HTTPS origin and limit package metadata responses to 48 MiB.
 
-Depsy ignores authentication entries and does not expand environment variables or search parent, nested or user-level configuration files. Configure tokens through LSP settings. Restart the language server after editing `.npmrc`. Registry selection does not change OSV queries.
+Configure authentication with an explicit HTTPS URL and an environment token under `registries.npm.scoped.<scope>`. The token applies to requests using that same registry URL, including unscoped packages when their default resolves to it. An auth-only entry cannot attach a token to a project-selected URL. There is currently no authentication field for the default registry.
+
+Depsy ignores authentication entries in `.npmrc` and does not expand environment variables or search parent, nested or user-level configuration files. Restart the language server after editing `.npmrc`. Registry selection does not change OSV queries.
 
 #### npm Scoped Registries
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `registries.npm.url` | string | Base registry URL |
+| `registries.npm.url` | string | Explicit default registry URL. Omit it or use an empty string to read the project default. |
 | `registries.npm.scoped` | object | Scoped registry configuration |
 
 **Example:**
@@ -413,7 +415,7 @@ For a cleaner interface showing only updates:
    }
    ```
 3. Restart Zed after configuration changes
-4. Check for typos in setting names
+4. Check for typos in setting names and verify option value types. If the server cannot parse initialization options, it uses defaults for other features and skips npm registry lookups until the settings are corrected and the server is restarted.
 
 ### Debugging
 

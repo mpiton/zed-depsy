@@ -216,7 +216,8 @@ struct PackageResponse {
     #[serde(rename = "dist-tags")]
     dist_tags: Option<DistTags>,
     versions: Option<HashMap<String, VersionMetadata>>,
-    time: Option<HashMap<String, String>>,
+    // Artifactory may return null for time.unpublished, and npm may return an object.
+    time: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,8 +361,8 @@ impl Registry for NpmRegistry {
                 time_map
                     .iter()
                     .filter(|(k, _)| *k != "created" && *k != "modified")
-                    .filter_map(|(version, date_str)| {
-                        DateTime::parse_from_rfc3339(date_str)
+                    .filter_map(|(version, value)| {
+                        DateTime::parse_from_rfc3339(value.as_str()?)
                             .ok()
                             .map(|dt| (version.clone(), dt.with_timezone(&Utc)))
                     })
@@ -473,6 +474,41 @@ mod tests {
             package_name.to_string()
         };
         assert_eq!(encoded, "lodash");
+    }
+
+    #[tokio::test]
+    async fn npm_time_ignores_non_string_metadata_and_keeps_release_dates() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        let registry = NpmRegistry {
+            base_url: server.uri(),
+            ..NpmRegistry::default()
+        };
+        let published = "2024-01-02T03:04:05Z";
+        for (name, unpublished) in [
+            ("artifactory", json!(null)),
+            ("unpublished", json!({"versions": ["0.9.0"]})),
+        ] {
+            Mock::given(path(format!("/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "dist-tags": {"latest": "1.0.0"},
+                    "versions": {"1.0.0": {}},
+                    "time": {"1.0.0": published, "unpublished": unpublished}
+                })))
+                .mount(&server)
+                .await;
+
+            let info = registry.get_version_info(name).await.unwrap();
+            assert_eq!(info.latest.as_deref(), Some("1.0.0"));
+            assert_eq!(info.versions, ["1.0.0"]);
+            assert_eq!(info.release_dates.len(), 1);
+            assert_eq!(
+                info.get_release_date("1.0.0"),
+                Some(published.parse().unwrap())
+            );
+        }
     }
 
     #[test]

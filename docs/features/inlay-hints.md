@@ -102,6 +102,14 @@ The package couldn't be found on the registry. Check the package name for typos.
 }
 ```
 
+### Warning Markers and Inline Diagnostics
+
+Depsy's `diagnostics.inline` setting also controls warning markers in version hints.
+`full` keeps the standard markers. `compact` omits warnings that the diagnostic
+already reports. `off` hides the warning markers and keeps available version
+updates visible. A hidden warning on the latest version suppresses the `✓` hint.
+Hover over the dependency for warning details. See [Configuration]({% link configuration.md %}#diagnostics).
+
 ### Hide Up-to-Date Hints
 
 To reduce visual noise, hide hints for packages that are already current:

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Set `lsp.depsy.initialization_options.diagnostics.inline` to `full` (default)
+  for standard warnings, `compact` for short warnings without repeated hint
+  markers, or `off` to hide the inline warning text. The display modes preserve
+  hover details and Project Diagnostics. To show inline diagnostics, enable
+  `diagnostics.inline.enabled` in Zed.
+
 - The language server reads default and scoped npm registry URLs from the
   workspace root `.npmrc` at startup. Use literal HTTPS URLs and a regular UTF-8
   file of at most 1 MiB. Invalid mappings skip lookups for the affected packages.
@@ -20,9 +26,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Version hints now request right padding to separate them from trailing punctuation.
+
 - Invalid LSP initialization options now pause npm lookups until the settings
   are corrected. This prevents a discarded private registry setting from
   sending package names to npmjs.org.
+
+### Fixed
+
+- Setting `security.show_in_hints` to `false` hides vulnerability counts in
+  version hints. Setting `security.show_diagnostics` to `false` suppresses
+  direct and transitive vulnerability diagnostics. Both options apply in all
+  inline modes.
+
+- npm packages no longer show `? Unknown` when the registry returns a value
+  that is not a string in the package `time` metadata, such as
+  `"unpublished": null` from JFrog Artifactory
+  ([#455](https://github.com/mpiton/zed-depsy/pull/455)). Such values are
+  skipped, and the other release dates are kept.
+
+### Security
+
+- Bumped `serde_json` from 1.0.154 to 1.0.157 in the language server lockfile
+  to fix RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 
 ## [2.2.1] - 2026-11-29
 

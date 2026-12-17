@@ -72,6 +72,18 @@ ring = "0.16.20"
 }
 ```
 
+### Inline Warning Display
+
+Set `lsp.depsy.initialization_options.diagnostics.inline` to control warning text
+for vulnerabilities, deprecations and yanked versions. Enable Zed's
+`diagnostics.inline.enabled` to show inline diagnostic text.
+
+- `full` shows the standard warning.
+- `compact` shows a short status or vulnerability count and omits duplicate warnings from version hints.
+- `off` hides the inline warning text and warning markers. Zed may still draw a small background mark.
+
+The full warning stays available on hover and in Project Diagnostics when its diagnostic is enabled.
+
 ### Vulnerability Diagnostic Settings
 
 Control vulnerability diagnostics separately:

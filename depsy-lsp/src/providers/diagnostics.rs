@@ -47,195 +47,195 @@ pub struct VulnSources<'a> {
     pub transitive: &'a hashbrown::HashMap<String, Vec<TransitiveVuln>>,
 }
 
+/// Severity threshold for vulnerability diagnostics, or complete suppression.
+#[derive(Clone, Copy)]
+pub enum VulnerabilityReporting {
+    Hidden,
+    AtLeast(VulnerabilitySeverity),
+}
+
+impl Default for VulnerabilityReporting {
+    fn default() -> Self {
+        Self::AtLeast(VulnerabilitySeverity::Low)
+    }
+}
+
+impl VulnerabilityReporting {
+    fn includes(self, vulnerability: &Vulnerability) -> bool {
+        match self {
+            Self::Hidden => false,
+            Self::AtLeast(min) => vulnerability.severity.meets_threshold(&min),
+        }
+    }
+}
+
 /// Diagnostic display settings and package filters from the user configuration.
 #[derive(Clone, Copy, Default)]
-pub struct PackageFilters<'a> {
+pub struct DiagnosticOptions<'a> {
     /// First-line presentation for dependency warnings.
     pub inline_mode: InlineMode,
-    /// Suppress direct and transitive vulnerability diagnostics for all packages.
-    pub hide_vulnerabilities: bool,
+    /// Which vulnerabilities may be reported.
+    pub vulnerabilities: VulnerabilityReporting,
     /// Package names (wildcards supported) that should be skipped.
     pub ignored: &'a [String],
     /// Packages whose deprecation is not reported.
     pub deprecated: DeprecatedFilter<'a>,
 }
 
+impl<'a> DiagnosticOptions<'a> {
+    pub(crate) fn from_config(config: &'a crate::config::Config) -> Self {
+        Self {
+            inline_mode: config.diagnostics.inline,
+            vulnerabilities: if config.security.show_diagnostics {
+                VulnerabilityReporting::AtLeast(config.security.min_severity_level())
+            } else {
+                VulnerabilityReporting::Hidden
+            },
+            ignored: &config.ignore,
+            deprecated: config.deprecated.diagnostics(),
+        }
+    }
+
+    pub(crate) fn reports_direct(
+        self,
+        dep: &Dependency,
+        file_type: FileType,
+        vulnerability: &Vulnerability,
+    ) -> bool {
+        self.vulnerabilities.includes(vulnerability)
+            && !(vulnerability.unmaintained
+                && self
+                    .deprecated
+                    .hides_dependency(dep, file_type.to_ecosystem()))
+    }
+
+    fn reports_transitive(self, transitive: &TransitiveVuln) -> bool {
+        self.vulnerabilities.includes(&transitive.vulnerability)
+            && !(transitive.vulnerability.unmaintained
+                && self.deprecated.hides(&transitive.package_name))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DependencyWarning {
+    Yanked,
+    Deprecated,
+    Vulnerabilities,
+}
+
+/// Choose the highest-priority warning that diagnostics will publish.
+pub(crate) fn dependency_warning(
+    dep: &Dependency,
+    version_info: Option<&VersionInfo>,
+    file_type: FileType,
+    transitive: &[TransitiveVuln],
+    options: DiagnosticOptions<'_>,
+) -> Option<DependencyWarning> {
+    if dep.is_local() {
+        return transitive
+            .iter()
+            .any(|finding| options.reports_transitive(finding))
+            .then_some(DependencyWarning::Vulnerabilities);
+    }
+
+    let info = version_info?;
+    if info.is_version_yanked(dep.effective_version()) {
+        Some(DependencyWarning::Yanked)
+    } else if info.deprecated
+        && !options
+            .deprecated
+            .hides_dependency(dep, file_type.to_ecosystem())
+    {
+        Some(DependencyWarning::Deprecated)
+    } else {
+        (info
+            .vulnerabilities
+            .iter()
+            .any(|v| options.reports_direct(dep, file_type, v))
+            || transitive
+                .iter()
+                .any(|finding| options.reports_transitive(finding)))
+        .then_some(DependencyWarning::Vulnerabilities)
+    }
+}
+
 /// Build LSP diagnostics for the given dependency list.
 ///
 /// For each non-ignored dependency the function performs a single cache lookup
-/// and may emit an outdated-version hint plus, when applicable, one
-/// higher-severity diagnostic (yanked, deprecated, or vulnerability summary)
-/// following the priority order documented in the [module level docs](self).
-///
-/// # Parameters
-///
-/// - `dependencies` — all dependencies parsed from the current manifest.
-/// - `cache` — read-only cache handle used to look up version metadata.
-/// - `cache_key_fn` — maps a package name to its cache key.
-/// - `min_severity` — when `Some`, exclude findings below this
-///   threshold from vulnerability diagnostics.
-/// - `file_type` — selects the OSV ecosystem used to look up `vulns.osv_results`,
-///   and formats registry names in yanked-version messages.
-/// - `vulns` — direct and transitive vulnerability data, see [`VulnSources`].
-/// - `filters` — package exclusions, deprecation rules and diagnostic display
-///   settings, including vulnerability visibility. See [`PackageFilters`].
-///
-/// # Returns
-///
-/// A [`Vec<Diagnostic>`] in dependency order. A registry dependency can
-/// contribute an outdated hint and one higher-priority diagnostic.
+/// and may emit an outdated-version hint and one warning according to the
+/// priority in the [module level docs](self).
 pub async fn create_diagnostics(
     dependencies: &[Dependency],
     cache: &impl ReadCache,
     cache_key_fn: impl Fn(&str) -> String,
-    min_severity: Option<VulnerabilitySeverity>,
     file_type: FileType,
     vulns: VulnSources<'_>,
-    filters: PackageFilters<'_>,
+    options: DiagnosticOptions<'_>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
     for dep in dependencies {
-        // Skip dependencies matching any `ignore` pattern (matches inlay_hints behavior).
-        if crate::config::is_package_ignored(&dep.name, filters.ignored) {
+        if crate::config::is_package_ignored(&dep.name, options.ignored) {
             continue;
         }
 
-        // Show informational diagnostic for local/path dependencies. An `npm:` spec
-        // names a registry package, so it continues below.
-        if dep.is_local() {
-            // No registry data applies, but the lockfile still attributes the
-            // vulnerable crates it pulls in to this line.
-            let transitive =
-                reported_transitive_vulns(dep, &vulns, min_severity.as_ref(), &filters);
-            diagnostics.push(if transitive.is_empty() {
-                create_local_dependency_diagnostic(dep)
-            } else {
-                create_vulnerability_summary_diagnostic(dep, &[], &transitive, filters.inline_mode)
-            });
-            continue;
-        }
-
-        // Single cache lookup per dependency: reuse the result for the outdated,
-        // yanked, deprecated, and vulnerability checks below. Avoids two
-        // back-to-back `spawn_blocking` round-trips against `SqliteCache`.
-        let cache_key = cache_key_fn(&dep.name);
-        let cached = cached_version_info(
-            cache,
-            &cache_key,
-            vulns.osv_results,
-            file_type.to_ecosystem(),
-            dep,
-        )
-        .await;
-
-        // Add outdated version diagnostic
-        if let Some(diag) = create_outdated_diagnostic(dep, cached.as_ref()) {
+        // Local dependencies can have transitive findings even without a registry entry.
+        let local = dep.is_local();
+        let info = if local {
+            None
+        } else {
+            cached_version_info(
+                cache,
+                &cache_key_fn(&dep.name),
+                vulns.osv_results,
+                file_type.to_ecosystem(),
+                dep,
+            )
+            .await
+        };
+        if let Some(diag) = create_outdated_diagnostic(dep, info.as_ref()) {
             diagnostics.push(diag);
         }
 
-        if let Some(mut version_info) = cached {
-            let package = npm_alias_package(file_type.to_ecosystem(), dep).unwrap_or(&dep.name);
-            if filters
-                .deprecated
-                .hides_dependency(dep, file_type.to_ecosystem())
-            {
-                version_info.hide_deprecation();
+        // Document data keeps transitive findings isolated from other workspaces.
+        let transitive = vulns
+            .transitive
+            .get(&dep.name)
+            .map_or(&[][..], Vec::as_slice);
+        let warning = match (
+            dependency_warning(dep, info.as_ref(), file_type, transitive, options),
+            &info,
+        ) {
+            (Some(DependencyWarning::Yanked), Some(info)) => {
+                create_yanked_diagnostic(dep, info, file_type, options.inline_mode)
             }
-            // Add yanked version diagnostic (highest priority)
-            if version_info.is_version_yanked(dep.effective_version()) {
-                tracing::debug!(
-                    "Package {} {} is yanked, creating diagnostic",
-                    dep.name,
-                    dep.version
-                );
-                diagnostics.push(create_yanked_diagnostic(
-                    dep,
-                    &version_info,
-                    file_type,
-                    filters.inline_mode,
-                ));
-            } else if version_info.deprecated {
-                // Add deprecation diagnostic
-                tracing::debug!(
-                    "Package {} {} is deprecated, creating diagnostic",
-                    dep.name,
-                    dep.version
-                );
-                diagnostics.push(create_deprecation_diagnostic(
-                    dep,
-                    package,
-                    &version_info,
-                    filters.inline_mode,
-                ));
-            } else if !filters.hide_vulnerabilities {
-                // Add vulnerability diagnostic (summary) only if not deprecated or yanked.
-                // Per-document transitive vulns are sourced from vulns.transitive to avoid
-                // cross-workspace contamination from the shared global version_cache.
-                let filtered_vulns: Vec<_> = version_info
-                    .vulnerabilities
+            (Some(DependencyWarning::Deprecated), Some(info)) => {
+                let package = npm_alias_package(file_type.to_ecosystem(), dep).unwrap_or(&dep.name);
+                create_deprecation_diagnostic(dep, package, info, options.inline_mode)
+            }
+            (Some(DependencyWarning::Vulnerabilities), _) => {
+                let direct: Vec<_> = info
                     .iter()
-                    .filter(|vuln| {
-                        min_severity
-                            .as_ref()
-                            .map(|min| meets_severity_threshold(&vuln.severity, min))
-                            .unwrap_or(true)
-                    })
+                    .flat_map(|info| &info.vulnerabilities)
+                    .filter(|v| options.reports_direct(dep, file_type, v))
                     .collect();
-
-                let filtered_transitive =
-                    reported_transitive_vulns(dep, &vulns, min_severity.as_ref(), &filters);
-
-                if !filtered_vulns.is_empty() || !filtered_transitive.is_empty() {
-                    diagnostics.push(create_vulnerability_summary_diagnostic(
-                        dep,
-                        &filtered_vulns,
-                        &filtered_transitive,
-                        filters.inline_mode,
-                    ));
-                }
+                let transitive: Vec<_> = transitive
+                    .iter()
+                    .filter(|finding| options.reports_transitive(finding))
+                    .collect();
+                create_vulnerability_summary_diagnostic(
+                    dep,
+                    &direct,
+                    &transitive,
+                    options.inline_mode,
+                )
             }
-        }
+            (None, _) if local => create_local_dependency_diagnostic(dep),
+            _ => continue,
+        };
+        diagnostics.push(warning);
     }
-
     diagnostics
-}
-
-/// Lists the transitive findings of `dep` that the user's filters let through.
-///
-/// Returns an empty list when vulnerability diagnostics are disabled. Otherwise,
-/// excludes findings below `min_severity` and unmaintained advisories for
-/// packages whose deprecation is hidden.
-fn reported_transitive_vulns<'a>(
-    dep: &Dependency,
-    vulns: &VulnSources<'a>,
-    min_severity: Option<&VulnerabilitySeverity>,
-    filters: &PackageFilters<'_>,
-) -> Vec<&'a TransitiveVuln> {
-    if filters.hide_vulnerabilities {
-        return Vec::new();
-    }
-    vulns
-        .transitive
-        .get(&dep.name)
-        .map(|found| {
-            found
-                .iter()
-                .filter(|t| {
-                    !(t.vulnerability.unmaintained && filters.deprecated.hides(&t.package_name))
-                })
-                .filter(|t| {
-                    min_severity
-                        .is_none_or(|min| meets_severity_threshold(&t.vulnerability.severity, min))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Check if a vulnerability severity meets the minimum threshold
-fn meets_severity_threshold(severity: &VulnerabilitySeverity, min: &VulnerabilitySeverity) -> bool {
-    severity.meets_threshold(min)
 }
 
 /// Create a diagnostic for an outdated dependency.
@@ -305,11 +305,15 @@ fn create_local_dependency_diagnostic(dep: &Dependency) -> Diagnostic {
 // visually blank first line without changing the severity or dropping details.
 const HIDDEN_LINE: &str = "\u{200b}\n";
 
+fn hide_first_line(details: &str) -> String {
+    format!("{HIDDEN_LINE}{details}")
+}
+
 fn warning_message(mode: InlineMode, summary: &str, details: String) -> String {
     match mode {
         InlineMode::Full => details,
         InlineMode::Compact => format!("{summary}\n{details}"),
-        InlineMode::Off => format!("{HIDDEN_LINE}{details}"),
+        InlineMode::Off => hide_first_line(&details),
     }
 }
 
@@ -536,13 +540,61 @@ pub fn build_transitive_summary_message(tv: &[&TransitiveVuln]) -> String {
 }
 
 /// Create a summary diagnostic for multiple vulnerabilities
+fn vulnerability_summary_message(
+    direct: &[&Vulnerability],
+    transitive: &[&TransitiveVuln],
+    inline: InlineMode,
+) -> String {
+    match inline {
+        InlineMode::Full => full_vulnerability_summary(direct, transitive),
+        InlineMode::Compact => compact_vulnerability_summary(direct, transitive),
+        InlineMode::Off => hide_first_line(&compact_vulnerability_summary(direct, transitive)),
+    }
+}
+
+fn full_vulnerability_summary(direct: &[&Vulnerability], transitive: &[&TransitiveVuln]) -> String {
+    if direct.is_empty() {
+        return build_transitive_summary_message(transitive);
+    }
+
+    let count = direct.len();
+    let noun = if count == 1 { "vuln" } else { "vulns" };
+    let ids: Vec<_> = direct.iter().map(|v| v.id.as_str()).collect();
+    let mut message = format!("⚠ {count} {noun}: {}", ids.join(", "));
+    if !transitive.is_empty() {
+        message.push_str(" — ");
+        message.push_str(&build_transitive_summary_message(transitive));
+    }
+    message
+}
+
+fn compact_vulnerability_summary(
+    direct: &[&Vulnerability],
+    transitive: &[&TransitiveVuln],
+) -> String {
+    let count = direct.len() + transitive.len();
+    let noun = if count == 1 { "vuln" } else { "vulns" };
+    let mut message = format!("⚠ {count} {noun}");
+    for vulnerability in direct {
+        message.push_str("\nDirect: ");
+        message.push_str(&vulnerability.id);
+    }
+    for finding in transitive {
+        message.push_str(&format!(
+            "\nTransitive: {}@{} ({})",
+            finding.package_name, finding.package_version, finding.vulnerability.id,
+        ));
+    }
+    message
+}
+
 fn create_vulnerability_summary_diagnostic(
     dep: &Dependency,
     vulns: &[&Vulnerability],
     transitive_vulns: &[&TransitiveVuln],
     inline: InlineMode,
 ) -> Diagnostic {
-    let count = vulns.len();
+    let total_count = vulns.len() + transitive_vulns.len();
 
     // Use the highest severity among all vulnerabilities (direct + transitive)
     let severity_to_num = |s: &VulnerabilitySeverity| match s {
@@ -575,45 +627,7 @@ fn create_vulnerability_summary_diagnostic(
         VulnerabilitySeverity::Low => DiagnosticSeverity::HINT,
     };
 
-    let total_count = count + transitive_vulns.len();
-    let message = match inline {
-        InlineMode::Full => {
-            if vulns.is_empty() {
-                // Transitive-only case
-                build_transitive_summary_message(transitive_vulns)
-            } else {
-                let vuln_word = if count == 1 { "vuln" } else { "vulns" };
-                let vuln_ids: Vec<_> = vulns.iter().map(|v| v.id.as_str()).collect();
-                let mut msg = format!("⚠ {count} {vuln_word}: {}", vuln_ids.join(", "));
-                if !transitive_vulns.is_empty() {
-                    let tv_msg = build_transitive_summary_message(transitive_vulns);
-                    msg.push_str(" — ");
-                    msg.push_str(&tv_msg);
-                }
-                msg
-            }
-        }
-        InlineMode::Compact | InlineMode::Off => {
-            let prefix = if inline == InlineMode::Off {
-                HIDDEN_LINE
-            } else {
-                ""
-            };
-            let noun = if total_count == 1 { "vuln" } else { "vulns" };
-            let mut message = format!("{prefix}⚠ {total_count} {noun}");
-            for vuln in vulns {
-                message.push_str("\nDirect: ");
-                message.push_str(&vuln.id);
-            }
-            for t in transitive_vulns {
-                message.push_str(&format!(
-                    "\nTransitive: {}@{} ({})",
-                    t.package_name, t.package_version, t.vulnerability.id
-                ));
-            }
-            message
-        }
-    };
+    let message = vulnerability_summary_message(vulns, transitive_vulns, inline);
 
     // Collect related information for direct vulnerabilities
     let related_info: Vec<_> = vulns
@@ -716,13 +730,12 @@ mod tests {
             std::slice::from_ref(&alias),
             &MemoryCache::new(),
             |name| format!("npm:{name}"),
-            None,
             FileType::Npm,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &transitive,
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -752,13 +765,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("npm:{name}"),
-            None,
             FileType::Npm,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -803,13 +815,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("npm:{name}"),
-            None,
             FileType::Npm,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -845,13 +856,12 @@ mod tests {
             std::slice::from_ref(&alias),
             &MemoryCache::new(),
             |name| format!("npm:{name}"),
-            None,
             FileType::Npm,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &transitive,
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -901,13 +911,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -934,13 +943,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -955,13 +963,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -970,22 +977,36 @@ mod tests {
 
     #[test]
     fn test_severity_filtering() {
-        assert!(meets_severity_threshold(
-            &VulnerabilitySeverity::Critical,
-            &VulnerabilitySeverity::Low
-        ));
-        assert!(meets_severity_threshold(
-            &VulnerabilitySeverity::High,
-            &VulnerabilitySeverity::Medium
-        ));
-        assert!(!meets_severity_threshold(
-            &VulnerabilitySeverity::Low,
-            &VulnerabilitySeverity::High
-        ));
-        assert!(meets_severity_threshold(
-            &VulnerabilitySeverity::Medium,
-            &VulnerabilitySeverity::Medium
-        ));
+        assert!(
+            VulnerabilityReporting::AtLeast(VulnerabilitySeverity::Low).includes(&Vulnerability {
+                severity: VulnerabilitySeverity::Critical,
+                ..high_vulnerability()
+            })
+        );
+        assert!(
+            VulnerabilityReporting::AtLeast(VulnerabilitySeverity::Medium).includes(
+                &Vulnerability {
+                    severity: VulnerabilitySeverity::High,
+                    ..high_vulnerability()
+                }
+            )
+        );
+        assert!(
+            !VulnerabilityReporting::AtLeast(VulnerabilitySeverity::High).includes(
+                &Vulnerability {
+                    severity: VulnerabilitySeverity::Low,
+                    ..high_vulnerability()
+                }
+            )
+        );
+        assert!(
+            VulnerabilityReporting::AtLeast(VulnerabilitySeverity::Medium).includes(
+                &Vulnerability {
+                    severity: VulnerabilitySeverity::Medium,
+                    ..high_vulnerability()
+                }
+            )
+        );
     }
 
     #[test]
@@ -1038,13 +1059,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1089,13 +1109,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1143,13 +1162,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1206,13 +1224,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1253,13 +1270,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1299,13 +1315,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1372,13 +1387,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1425,13 +1439,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1462,13 +1475,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1502,13 +1514,12 @@ mod tests {
             &deps,
             &MemoryCache::new(),
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &doc_transitives,
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1558,13 +1569,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1621,13 +1631,15 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            Some(VulnerabilitySeverity::High),
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions {
+                vulnerabilities: VulnerabilityReporting::AtLeast(VulnerabilitySeverity::High),
+                ..Default::default()
+            },
         )
         .await;
 
@@ -1664,13 +1676,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1709,13 +1720,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1855,13 +1865,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1906,13 +1915,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1957,13 +1965,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results,
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -1999,13 +2006,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Npm,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -2071,13 +2077,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &doc_transitives,
             },
-            PackageFilters::default(),
+            DiagnosticOptions::default(),
         )
         .await;
 
@@ -2147,26 +2152,25 @@ mod tests {
             osv_results: &osv_results,
             transitive: &transitive,
         };
-        let build = |hide_vulnerabilities| {
+        let build = |vulnerabilities| {
             create_diagnostics(
                 &deps,
                 &cache,
                 |name| format!("test:{name}"),
-                Some(VulnerabilitySeverity::Low),
                 FileType::Cargo,
                 sources,
-                PackageFilters {
-                    hide_vulnerabilities,
+                DiagnosticOptions {
+                    vulnerabilities,
                     ..Default::default()
                 },
             )
         };
-        let visible = build(false).await;
+        let visible = build(VulnerabilityReporting::default()).await;
         assert_eq!(visible.len(), 3);
         assert!(visible[1].message.contains("scheduler@1.2.3"));
         assert!(visible[2].message.contains("scheduler@1.2.3"));
 
-        let hidden = build(true).await;
+        let hidden = build(VulnerabilityReporting::Hidden).await;
         assert_eq!(hidden.len(), 2);
         assert_eq!(hidden[0], visible[0]);
         assert_eq!(hidden[1].message, "→ Local");
@@ -2220,13 +2224,15 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            Some(VulnerabilitySeverity::High),
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &doc_transitives,
             },
-            PackageFilters::default(),
+            DiagnosticOptions {
+                vulnerabilities: VulnerabilityReporting::AtLeast(VulnerabilitySeverity::High),
+                ..Default::default()
+            },
         )
         .await;
 
@@ -2275,13 +2281,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters {
+            DiagnosticOptions {
                 ignored: &ignored,
                 ..Default::default()
             },
@@ -2313,13 +2318,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters {
+            DiagnosticOptions {
                 ignored: &ignored,
                 ..Default::default()
             },
@@ -2351,13 +2355,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters {
+            DiagnosticOptions {
                 ignored: &ignored,
                 ..Default::default()
             },
@@ -2392,13 +2395,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results_for(&deps, vulnerabilities),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters {
+            DiagnosticOptions {
                 ignored: &[],
                 deprecated: deprecated.diagnostics(),
                 ..Default::default()
@@ -2493,13 +2495,12 @@ mod tests {
                 std::slice::from_ref(&alias),
                 &MemoryCache::new(),
                 |name| format!("npm:{name}"),
-                None,
                 FileType::Npm,
                 VulnSources {
                     osv_results: &osv_results,
                     transitive: &transitive,
                 },
-                PackageFilters {
+                DiagnosticOptions {
                     ignored: &[],
                     deprecated: deprecated.diagnostics(),
                     ..Default::default()
@@ -2534,13 +2535,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &osv_results_for(&deps, Vec::new()),
                 transitive: &hashbrown::HashMap::new(),
             },
-            PackageFilters {
+            DiagnosticOptions {
                 ignored: &[],
                 deprecated: deprecated.diagnostics(),
                 ..Default::default()
@@ -2614,13 +2614,12 @@ mod tests {
             &deps,
             &cache,
             |name| format!("test:{name}"),
-            None,
             FileType::Cargo,
             VulnSources {
                 osv_results: &VulnerabilityCache::with_ttl(3600),
                 transitive: &transitive,
             },
-            PackageFilters {
+            DiagnosticOptions {
                 ignored: &[],
                 deprecated: deprecated.diagnostics(),
                 ..Default::default()

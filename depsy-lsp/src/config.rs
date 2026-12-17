@@ -75,6 +75,8 @@ pub enum InlineMode {
     Full,
 }
 
+// Use the default mode for invalid values so one typo does not reset the rest
+// of the initialization options to their defaults.
 impl<'de> Deserialize<'de> for InlineMode {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;

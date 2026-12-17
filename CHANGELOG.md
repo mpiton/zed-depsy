@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Version hints now request right padding to separate them from trailing punctuation.
 
+### Fixed
+
+- Setting `security.show_in_hints` to `false` hides vulnerability counts in
+  version hints. Setting `security.show_diagnostics` to `false` suppresses
+  direct and transitive vulnerability diagnostics. Both options apply in all
+  inline modes.
+
 ## [2.2.1] - 2026-11-29
 
 ### Changed

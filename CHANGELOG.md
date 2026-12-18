@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `registries.npm.url`: Depsy sends no token to a default registry chosen only
   by the project `.npmrc`. When a scoped entry configures a token for the same
   registry URL, `registries.npm.auth` takes precedence and a warning names the
-  overridden scope. This also holds when its variable is unset or its token is
-  not a valid header value: Depsy then sends no token to that URL.
+  overridden scope. This also holds when its variable is unset or blank, or its
+  token is not a valid header value: Depsy then sends no token to that URL.
 
 - Set `inlay_hints.show_version_breakdown` to `true` to show clickable latest,
   major, minor and patch targets for npm `package.json`. The option defaults to

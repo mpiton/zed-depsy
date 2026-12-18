@@ -103,8 +103,8 @@ fn bearer_headers(token: &str) -> Option<HeaderMap> {
 ///
 /// Returns `None` when the entry is absent, when its `type` is not `env` or
 /// its `variable` is empty, or when the explicit default URL is not HTTPS.
-/// The header is `None` when the token variable is unset or its value is not
-/// a valid header value: the entry still claims its URL, so no scoped token
+/// The header is `None` when the token variable is unset or blank, or its
+/// value is not a valid header value: the entry still claims its URL, so no scoped token
 /// is sent there. A warning reports each case except an absent entry.
 fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>)> {
     let auth = config.auth.as_ref()?;
@@ -127,10 +127,11 @@ fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>
         );
         return None;
     };
-    let Some(token) = auth.get_token() else {
+    let token = auth.get_token().filter(|token| !token.trim().is_empty());
+    let Some(token) = token else {
         tracing::warn!(
             variable = auth.variable,
-            "npm default registry token variable is unset"
+            "npm default registry token variable is unset or blank, no token is sent"
         );
         return Some((key, None));
     };
@@ -1084,6 +1085,31 @@ mod tests {
 
         assert_eq!(bearer(&registry, "demo"), None);
         assert_eq!(bearer(&registry, "@company/demo"), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_with_a_blank_token_sends_no_token() {
+        const DEFAULT: &str = "DEPSY_TEST_DEFAULT_NPM_TOKEN";
+        const SCOPED: &str = "DEPSY_TEST_SCOPED_NPM_TOKEN";
+        for blank in ["", "  "] {
+            let registry = registry_from_settings(
+                serde_json::json!({
+                    "url": "https://packages.example/npm",
+                    "auth": {"type": "env", "variable": DEFAULT},
+                    "scoped": {
+                        "company": {
+                            "url": "https://packages.example/npm",
+                            "auth": {"type": "env", "variable": SCOPED}
+                        }
+                    }
+                }),
+                &[(DEFAULT, blank), (SCOPED, "scoped-token")],
+            );
+
+            assert_eq!(bearer(&registry, "demo"), None);
+            assert_eq!(bearer(&registry, "@company/demo"), None);
+        }
     }
 
     #[test]

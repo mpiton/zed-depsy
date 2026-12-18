@@ -286,6 +286,8 @@ Configure authentication with an explicit HTTPS URL and an environment token und
 
 Depsy ignores authentication entries in `.npmrc` and does not expand environment variables or search parent, nested or user-level configuration files. Restart the language server after editing `.npmrc`. Registry selection does not change OSV queries.
 
+At startup, the Depsy logs list each scope mapped in `.npmrc` with the source of its registry (LSP settings or project `.npmrc`) and the registry host, with the port when the URL sets a non-default one. A warning reports each scope whose lookups are skipped, and another reports skipped lookups for scopes with no mapping. The logs never show URL paths or tokens.
+
 #### npm Scoped Registries
 
 | Option | Type | Description |
@@ -429,7 +431,7 @@ For a cleaner interface showing only updates:
    }
    ```
 3. Restart Zed after configuration changes
-4. Check for typos in setting names and verify option value types. If the server cannot parse initialization options, it uses defaults for other features and skips npm registry lookups until the settings are corrected and the server is restarted.
+4. Check for typos in setting names and verify option value types. If the server cannot parse initialization options, it uses defaults for other features and skips npm registry lookups until the settings are corrected and the server is restarted. The warning in the Depsy logs names the path of the invalid option, for example `registries.npm.scoped.tools.auth`, and the kind of problem. It never shows the option value.
 
 ### Debugging
 

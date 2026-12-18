@@ -786,16 +786,21 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn project_default_reuses_auth_for_the_same_explicit_registry_url() {
-        use crate::config::{NpmScopedConfig, ProjectNpmRegistries, ProjectNpmRoute};
+        use crate::config::{AuthConfig, NpmScopedConfig, ProjectNpmRegistries, ProjectNpmRoute};
 
+        const VARIABLE: &str = "DEPSY_TEST_SHARED_NPM_TOKEN";
         let url = "https://packages.example/npm";
         let config = NpmRegistryConfig {
             scoped: HashMap::from([(
                 "tools".to_owned(),
                 NpmScopedConfig {
                     url: format!("{url}/"),
-                    auth: None,
+                    auth: Some(AuthConfig {
+                        auth_type: "env".to_owned(),
+                        variable: VARIABLE.to_owned(),
+                    }),
                 },
             )]),
             project: ProjectNpmRegistries {
@@ -808,15 +813,23 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut registry =
+        let previous = std::env::var_os(VARIABLE);
+        // SAFETY: `#[serial]` excludes the other tests that change the environment, and
+        // no other test uses this variable. Tests without `#[serial]` can still read the
+        // environment from other threads. That residual race is accepted here, as in
+        // the `auth/npmrc.rs` tests.
+        unsafe {
+            std::env::set_var(VARIABLE, "test-token");
+        }
+        let registry =
             NpmRegistry::with_client_and_config(create_shared_client().unwrap(), &config);
-        // Model the header already loaded from an explicitly configured scoped token.
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer test-token"));
-        let explicit_url = registry.get_registry_url("@tools/demo").url().unwrap();
-        registry
-            .auth_headers
-            .insert(auth_key(explicit_url).unwrap(), headers);
+        // SAFETY: same as the `set_var` call above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(VARIABLE, value),
+                None => std::env::remove_var(VARIABLE),
+            }
+        }
 
         let default = registry.get_registry_url("demo");
         assert_eq!(default, NpmRoute::Project(url));

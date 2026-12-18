@@ -168,7 +168,7 @@ The extension could not download the language-server release matching its own ve
 3. For scoped npm packages, ensure `@scope/name` format
 4. Network issues may cause temporary failures
 5. Check if package was recently unpublished/yanked
-6. For npm, check the selected registry in the Depsy logs. Use literal HTTPS URLs in the root `.npmrc` and check for malformed scope keys. If the logs report invalid LSP initialization options, correct the settings and restart the language server. See [Project npm registries]({% link configuration.md %}#project-npm-registries).
+6. For npm, check the selected registry in the Depsy logs. Use literal HTTPS URLs in the root `.npmrc` and check for malformed scope keys. If the logs report invalid LSP initialization options, correct the option named in the warning and restart the language server. See [Project npm registries]({% link configuration.md %}#project-npm-registries).
 
 ## Vulnerability Scan Issues
 

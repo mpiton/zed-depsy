@@ -36,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are corrected. This prevents a discarded private registry setting from
   sending package names to npmjs.org.
 
+- The warning for invalid LSP initialization options now names the offending
+  option, for example `registries.npm.scoped.tools.url`. It never includes the
+  option value.
+
+- The language server log now lists the registry of each npm scope read from
+  the project `.npmrc`: the scope, whether the route comes from the project or
+  from LSP settings, and the registry host with its port when the URL sets
+  a non-default one. It also reports blocked scopes and blocked lookups for scopes without a mapping.
+
 ### Documentation
 
 - The debounce section of `docs/architecture.md` no longer mentions a content

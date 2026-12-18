@@ -414,6 +414,16 @@ impl NpmRegistryConfig {
             .and_then(|(_, cfg)| nonblank_url(&cfg.url))
     }
 
+    /// Route of a scope that has its own mapping.
+    ///
+    /// An explicit LSP setting wins over the project route.
+    pub(crate) fn scoped_route(&self, scope: &str) -> Option<NpmRoute<'_>> {
+        if let Some(url) = self.scoped_url(scope) {
+            return Some(NpmRoute::Explicit(url));
+        }
+        self.project.scoped.get(scope).map(NpmRoute::from)
+    }
+
     pub(crate) fn default_route(&self) -> NpmRoute<'_> {
         if let Some(url) = self.url.as_deref().and_then(nonblank_url) {
             return NpmRoute::Explicit(url);
@@ -430,11 +440,8 @@ impl NpmRegistryConfig {
             .strip_prefix('@')
             .and_then(|p| p.split_once('/'))
         {
-            if let Some(url) = self.scoped_url(scope) {
-                return NpmRoute::Explicit(url);
-            }
-            if let Some(route) = self.project.scoped.get(scope) {
-                return route.into();
+            if let Some(route) = self.scoped_route(scope) {
+                return route;
             }
             if self.project.block_unmapped_scopes {
                 return NpmRoute::Blocked;
@@ -513,12 +520,57 @@ impl SecurityConfig {
     }
 }
 
+/// Invalid initialization option, described without its value.
+///
+/// Option values can hold registry URLs or secrets, so only the option path
+/// and a coarse reason are kept.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason} at `{option}`")]
+pub struct InitOptionsError {
+    /// Dotted path of the offending option, `.` for the options root.
+    ///
+    /// Holds option names and user-chosen map keys such as a scope or a
+    /// registry name, never an option value.
+    pub option: String,
+    /// Kind of failure, free of user input
+    pub reason: &'static str,
+}
+
+impl InitOptionsError {
+    fn from_serde(error: &serde_path_to_error::Error<serde_json::Error>) -> Self {
+        // The serde message quotes the offending value. Keep its kind only.
+        let message = error.inner().to_string();
+        let mut option = error.path().to_string();
+        let reason = if let Some(field) = message
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next())
+        {
+            // serde reports a missing field at its parent. The field name
+            // comes from the config types, not from the user. The parent is
+            // never the root, which has no required field.
+            option.push('.');
+            option.push_str(field);
+            "missing required option"
+        } else if message.starts_with("invalid type") {
+            "unexpected option type"
+        } else {
+            "invalid option value"
+        };
+        Self { option, reason }
+    }
+}
+
 impl Config {
     /// Parse initialization options. The caller decides how to handle invalid settings.
-    pub fn from_init_options(options: Option<serde_json::Value>) -> serde_json::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the path of the first option that does not match the expected shape.
+    pub fn from_init_options(options: Option<serde_json::Value>) -> Result<Self, InitOptionsError> {
         match options {
             None | Some(serde_json::Value::Null) => Ok(Self::default()),
-            Some(value) => serde_json::from_value(value),
+            Some(value) => serde_path_to_error::deserialize(value)
+                .map_err(|error| InitOptionsError::from_serde(&error)),
         }
     }
 }
@@ -740,6 +792,39 @@ mod tests {
     fn test_from_init_options_invalid_json() {
         let json = json!("invalid");
         assert!(Config::from_init_options(Some(json)).is_err());
+    }
+
+    #[test]
+    fn invalid_init_options_name_the_option_without_its_value() {
+        let error = Config::from_init_options(Some(json!({
+            "registries": {"npm": {"scoped": {"tools": {"url": "https://tools.example", "auth": "s3cr3t-value"}}}}
+        })))
+        .unwrap_err();
+        assert_eq!(error.option, "registries.npm.scoped.tools.auth");
+        assert_eq!(error.reason, "unexpected option type");
+        assert!(!error.to_string().contains("s3cr3t"), "{error}");
+        assert!(error.to_string().contains(&error.option), "{error}");
+
+        let error = Config::from_init_options(Some(json!({
+            "registries": {"cargo": {"registries": {"private": {}}}}
+        })))
+        .unwrap_err();
+        assert_eq!(
+            error.option,
+            "registries.cargo.registries.private.index_url"
+        );
+        assert_eq!(error.reason, "missing required option");
+
+        let error =
+            Config::from_init_options(Some(json!({"cache": {"debounce_ms": -1}}))).unwrap_err();
+        assert_eq!(error.option, "cache.debounce_ms");
+        assert_eq!(error.reason, "invalid option value");
+        assert!(!error.to_string().contains("-1"), "{error}");
+
+        let error = Config::from_init_options(Some(json!("s3cr3t-value"))).unwrap_err();
+        assert_eq!(error.option, ".");
+        assert_eq!(error.reason, "unexpected option type");
+        assert!(!error.to_string().contains("s3cr3t"), "{error}");
     }
 
     #[test]

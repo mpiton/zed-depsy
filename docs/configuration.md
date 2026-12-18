@@ -286,7 +286,7 @@ Configure authentication with an explicit HTTPS URL and an environment token und
 
 Depsy ignores authentication entries in `.npmrc` and does not expand environment variables or search parent, nested or user-level configuration files. Restart the language server after editing `.npmrc`. Registry selection does not change OSV queries.
 
-At startup, the Depsy logs list each scope mapped in `.npmrc` with the source of its registry (LSP settings or project `.npmrc`) and the registry host, with the port when the URL sets one. A warning reports each scope whose lookups are skipped, and another reports skipped lookups for scopes with no mapping. The logs never show URL paths or tokens.
+At startup, the Depsy logs list each scope mapped in `.npmrc` with the source of its registry (LSP settings or project `.npmrc`) and the registry host, with the port when the URL sets a non-default one. A warning reports each scope whose lookups are skipped, and another reports skipped lookups for scopes with no mapping. The logs never show URL paths or tokens.
 
 #### npm Scoped Registries
 

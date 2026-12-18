@@ -43,8 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The language server log now lists the registry of each npm scope read from
   the project `.npmrc`: the scope, whether the route comes from the project or
   from LSP settings, and the registry host with its port when the URL sets
-  one. It also reports blocked scopes and
-  blocked lookups for scopes without a mapping.
+  a non-default one. It also reports blocked scopes and blocked lookups for scopes without a mapping.
 
 ### Documentation
 

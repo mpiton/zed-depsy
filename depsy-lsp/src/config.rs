@@ -306,55 +306,141 @@ pub const DEFAULT_MAVEN_REGISTRY_URL: &str = "https://repo1.maven.org/maven2";
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct NpmScopedConfig {
     /// Registry URL for this scope
+    #[serde(default)]
     pub url: String,
     /// Authentication configuration
     #[serde(default)]
     pub auth: Option<AuthConfig>,
 }
 
-/// npm registry configuration
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct NpmRegistryConfig {
-    /// Default registry URL
-    pub url: String,
-    /// Scope-specific registry configurations (scope name without @)
-    #[serde(default)]
-    pub scoped: HashMap<String, NpmScopedConfig>,
+/// Registry selection from the workspace .npmrc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectNpmRoute {
+    Url(String),
+    Blocked,
 }
 
-impl Default for NpmRegistryConfig {
-    fn default() -> Self {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectNpmRegistries {
+    pub default: Option<ProjectNpmRoute>,
+    pub scoped: HashMap<String, ProjectNpmRoute>,
+    pub block_unmapped_scopes: bool,
+}
+
+impl ProjectNpmRegistries {
+    /// A file or settings error can hide private routes from the resolver.
+    pub(crate) fn unavailable() -> Self {
         Self {
-            url: DEFAULT_NPM_REGISTRY_URL.to_string(),
-            scoped: HashMap::new(),
+            default: Some(ProjectNpmRoute::Blocked),
+            block_unmapped_scopes: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn has_urls(&self) -> bool {
+        matches!(self.default, Some(ProjectNpmRoute::Url(_)))
+            || self
+                .scoped
+                .values()
+                .any(|route| matches!(route, ProjectNpmRoute::Url(_)))
+    }
+}
+
+/// Resolved route for a package. Project-provided URLs use stricter HTTP rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpmRoute<'a> {
+    BuiltIn,
+    Explicit(&'a str),
+    Project(&'a str),
+    Blocked,
+}
+
+impl<'a> NpmRoute<'a> {
+    pub fn url(self) -> Option<&'a str> {
+        match self {
+            Self::BuiltIn => Some(DEFAULT_NPM_REGISTRY_URL),
+            Self::Explicit(url) | Self::Project(url) => Some(url),
+            Self::Blocked => None,
         }
     }
 }
 
+impl<'a> From<&'a ProjectNpmRoute> for NpmRoute<'a> {
+    fn from(route: &'a ProjectNpmRoute) -> Self {
+        match route {
+            ProjectNpmRoute::Url(url) => Self::Project(url),
+            ProjectNpmRoute::Blocked => Self::Blocked,
+        }
+    }
+}
+
+/// npm registry configuration
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct NpmRegistryConfig {
+    /// Explicit default registry URL. A blank or missing URL leaves it unset.
+    #[serde(deserialize_with = "nonblank_npm_url")]
+    pub url: Option<String>,
+    /// Scope-specific registry configurations (scope name without @)
+    pub scoped: HashMap<String, NpmScopedConfig>,
+    /// Resolved only from the current workspace at startup.
+    #[serde(skip)]
+    pub(crate) project: ProjectNpmRegistries,
+}
+
+fn nonblank_npm_url<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .and_then(|url| nonblank_url(&url).map(str::to_owned)))
+}
+
+pub(crate) fn nonblank_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    (!url.is_empty()).then_some(url)
+}
+
 impl NpmRegistryConfig {
-    /// URL of the registry configured for `scope` (without `@`).
-    ///
-    /// Scope names are compared without whitespace and `@`. When several spellings of a scope are
-    /// configured, the first in sort order wins, so cache keys and requests agree on the registry.
+    /// Explicit URL for a scope. If several spellings match, the first in sort
+    /// order wins. Blank URLs are unset and carry no authentication.
     pub fn scoped_url(&self, scope: &str) -> Option<&str> {
         self.scoped
             .iter()
             .filter(|(name, cfg)| {
                 let name = name.trim();
-                !cfg.url.is_empty() && name.strip_prefix('@').unwrap_or(name) == scope
+                nonblank_url(&cfg.url).is_some() && name.strip_prefix('@').unwrap_or(name) == scope
             })
             .min_by_key(|(name, _)| name.as_str())
-            .map(|(_, cfg)| cfg.url.as_str())
+            .and_then(|(_, cfg)| nonblank_url(&cfg.url))
     }
 
-    /// URL of the registry that serves `package_name`, its scope's registry if it has one.
-    pub fn url_for(&self, package_name: &str) -> &str {
-        package_name
+    pub(crate) fn default_route(&self) -> NpmRoute<'_> {
+        if let Some(url) = self.url.as_deref().and_then(nonblank_url) {
+            return NpmRoute::Explicit(url);
+        }
+        self.project
+            .default
+            .as_ref()
+            .map_or(NpmRoute::BuiltIn, NpmRoute::from)
+    }
+
+    /// The route used by both the npm client and the cache.
+    pub fn url_for(&self, package_name: &str) -> NpmRoute<'_> {
+        if let Some((scope, _)) = package_name
             .strip_prefix('@')
-            .and_then(|scoped| scoped.split_once('/'))
-            .and_then(|(scope, _)| self.scoped_url(scope))
-            .unwrap_or(&self.url)
+            .and_then(|p| p.split_once('/'))
+        {
+            if let Some(url) = self.scoped_url(scope) {
+                return NpmRoute::Explicit(url);
+            }
+            if let Some(route) = self.project.scoped.get(scope) {
+                return route.into();
+            }
+            if self.project.block_unmapped_scopes {
+                return NpmRoute::Blocked;
+            }
+        }
+        self.default_route()
     }
 }
 
@@ -428,11 +514,11 @@ impl SecurityConfig {
 }
 
 impl Config {
-    /// Parse configuration from initialization options
-    pub fn from_init_options(options: Option<serde_json::Value>) -> Self {
+    /// Parse initialization options. The caller decides how to handle invalid settings.
+    pub fn from_init_options(options: Option<serde_json::Value>) -> serde_json::Result<Self> {
         match options {
-            Some(value) => serde_json::from_value(value).unwrap_or_default(),
-            None => Self::default(),
+            None | Some(serde_json::Value::Null) => Ok(Self::default()),
+            Some(value) => serde_json::from_value(value),
         }
     }
 }
@@ -498,7 +584,7 @@ mod tests {
             "ignore": ["test-*", "internal-pkg"]
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert!(!config.inlay_hints.enabled);
         assert!(!config.inlay_hints.show_up_to_date);
         assert!(!config.diagnostics.enabled);
@@ -508,7 +594,7 @@ mod tests {
 
     #[test]
     fn deprecated_warnings_are_shown_by_default() {
-        let config = Config::from_init_options(Some(json!({})));
+        let config = Config::from_init_options(Some(json!({}))).unwrap();
         assert!(config.deprecated.show_in_hints);
         assert!(config.deprecated.show_diagnostics);
         assert!(config.deprecated.allow.is_empty());
@@ -524,7 +610,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert!(!config.deprecated.show_in_hints);
         assert!(!config.deprecated.show_diagnostics);
         assert_eq!(config.deprecated.allow, ["fxhash", "@old/*"]);
@@ -537,7 +623,7 @@ mod tests {
             "inlay_hints": { "enabled": false }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert_eq!(config.deprecated.allow, ["fxhash"]);
         assert!(config.deprecated.show_in_hints);
         assert!(config.deprecated.show_diagnostics);
@@ -552,7 +638,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert!(!config.inlay_hints.enabled);
         // Other fields should use defaults
         assert!(config.inlay_hints.show_up_to_date);
@@ -575,7 +661,8 @@ mod tests {
                 "diagnostics": { "inline": value },
                 "security": { "min_severity": "medium" },
                 "inlay_hints": { "show_up_to_date": false }
-            })));
+            })))
+            .unwrap();
             assert_eq!(config.diagnostics.inline, expected);
             assert!(config.security.enabled && config.security.show_diagnostics);
             assert_eq!(config.security.min_severity, "medium");
@@ -605,7 +692,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert!(!config.security.enabled);
         assert!(!config.security.show_in_hints);
         assert!(!config.security.show_diagnostics);
@@ -644,7 +731,7 @@ mod tests {
 
     #[test]
     fn test_from_init_options_none() {
-        let config = Config::from_init_options(None);
+        let config = Config::from_init_options(None).unwrap();
         assert!(config.inlay_hints.enabled);
         assert!(config.diagnostics.enabled);
     }
@@ -652,8 +739,7 @@ mod tests {
     #[test]
     fn test_from_init_options_invalid_json() {
         let json = json!("invalid");
-        let config = Config::from_init_options(Some(json));
-        assert!(config.inlay_hints.enabled);
+        assert!(Config::from_init_options(Some(json)).is_err());
     }
 
     #[test]
@@ -689,7 +775,8 @@ mod tests {
             let config = Config::from_init_options(Some(serde_json::json!({
                 "cache": { "ttl_secs": ttl_secs },
                 "ignore": ["lodash"]
-            })));
+            })))
+            .unwrap();
 
             assert_eq!(config.cache.ttl().as_secs(), expected, "{ttl_secs}");
             assert_eq!(config.ignore, ["lodash"], "{ttl_secs}");
@@ -712,14 +799,14 @@ mod tests {
     #[test]
     fn test_npm_registry_config_defaults() {
         let config = NpmRegistryConfig::default();
-        assert_eq!(config.url, "https://registry.npmjs.org");
+        assert_eq!(config.url_for("react"), NpmRoute::BuiltIn);
         assert!(config.scoped.is_empty());
     }
 
     #[test]
     fn test_registries_config_defaults() {
         let config = RegistriesConfig::default();
-        assert_eq!(config.npm.url, "https://registry.npmjs.org");
+        assert_eq!(config.npm.url_for("react"), NpmRoute::BuiltIn);
     }
 
     #[test]
@@ -740,8 +827,11 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
-        assert_eq!(config.registries.npm.url, "https://npm.company.com");
+        let config = Config::from_init_options(Some(json)).unwrap();
+        assert_eq!(
+            config.registries.npm.url.as_deref(),
+            Some("https://npm.company.com")
+        );
         assert_eq!(config.registries.npm.scoped.len(), 2);
         assert_eq!(
             config.registries.npm.scoped.get("company").unwrap().url,
@@ -765,11 +855,23 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(config.url_for("lodash"), "https://npm.company.com");
-        assert_eq!(config.url_for("@other/pkg"), "https://npm.company.com");
-        assert_eq!(config.url_for("@empty/pkg"), "https://npm.company.com");
+        assert_eq!(
+            config.url_for("lodash"),
+            NpmRoute::Explicit("https://npm.company.com")
+        );
+        assert_eq!(
+            config.url_for("@other/pkg"),
+            NpmRoute::Explicit("https://npm.company.com")
+        );
+        assert_eq!(
+            config.url_for("@empty/pkg"),
+            NpmRoute::Explicit("https://npm.company.com")
+        );
         // "@zeta" sorts before "zeta"
-        assert_eq!(config.url_for("@zeta/pkg"), "https://second.example.com");
+        assert_eq!(
+            config.url_for("@zeta/pkg"),
+            NpmRoute::Explicit("https://second.example.com")
+        );
     }
 
     #[test]
@@ -782,8 +884,11 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
-        assert_eq!(config.registries.npm.url, "https://custom.registry.com");
+        let config = Config::from_init_options(Some(json)).unwrap();
+        assert_eq!(
+            config.registries.npm.url.as_deref(),
+            Some("https://custom.registry.com")
+        );
         assert!(config.registries.npm.scoped.is_empty());
     }
 
@@ -791,8 +896,8 @@ mod tests {
     fn test_registries_config_empty() {
         let json = json!({});
 
-        let config = Config::from_init_options(Some(json));
-        assert_eq!(config.registries.npm.url, "https://registry.npmjs.org");
+        let config = Config::from_init_options(Some(json)).unwrap();
+        assert_eq!(config.registries.npm.url_for("react"), NpmRoute::BuiltIn);
     }
 
     #[test]
@@ -828,7 +933,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         let scoped = config.registries.npm.scoped.get("company").unwrap();
         assert_eq!(scoped.url, "https://npm.company.com");
 
@@ -862,7 +967,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         let scoped = config.registries.npm.scoped.get("company").unwrap();
         let auth = scoped.auth.as_ref().unwrap();
 
@@ -897,7 +1002,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert_eq!(config.registries.cargo.registries.len(), 2);
 
         let kellnr = config.registries.cargo.registries.get("kellnr").unwrap();
@@ -915,7 +1020,7 @@ mod tests {
     #[test]
     fn test_cargo_registry_config_empty() {
         let json = json!({});
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert!(config.registries.cargo.registries.is_empty());
     }
 
@@ -937,7 +1042,7 @@ mod tests {
             }
         });
 
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         let scoped = config.registries.npm.scoped.get("company").unwrap();
         let auth = scoped.auth.as_ref().unwrap();
 
@@ -963,7 +1068,7 @@ mod tests {
                 }
             }
         });
-        let config = Config::from_init_options(Some(json));
+        let config = Config::from_init_options(Some(json)).unwrap();
         assert_eq!(
             config.registries.maven.url,
             "https://nexus.internal.corp/repository/maven-public"

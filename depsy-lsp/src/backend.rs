@@ -166,7 +166,12 @@ fn cache_key_for(
             Some(config) => (config.index_url.as_str(), None),
             None => return file_type.cache_key(name),
         },
-        (FileType::Npm, _) => (registries.npm.url_for(name), Some(DEFAULT_NPM_REGISTRY_URL)),
+        (FileType::Npm, _) => {
+            let Some(url) = registries.npm.url_for(name).url() else {
+                return format!("blocked-npm@{}", file_type.fmt_cache_key(name));
+            };
+            (url, Some(DEFAULT_NPM_REGISTRY_URL))
+        }
         (FileType::Maven, _) => (
             registries.maven.url.as_str(),
             Some(DEFAULT_MAVEN_REGISTRY_URL),
@@ -1610,23 +1615,53 @@ fn write_transitive_vulns(
 #[tower_lsp::async_trait]
 impl LanguageServer for DepsyBackend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
-        // Parse configuration from initialization options
-        let config = Config::from_init_options(params.initialization_options);
-        tracing::info!("Configuration: {config:?}");
+        let (mut config, valid_settings) =
+            match Config::from_init_options(params.initialization_options) {
+                Ok(config) => (config, true),
+                Err(error) => {
+                    let message = error.to_string();
+                    let reason = if message.starts_with("invalid type") {
+                        "unexpected option type"
+                    } else if message.starts_with("missing field") {
+                        "missing required option"
+                    } else {
+                        "invalid option value"
+                    };
+                    tracing::warn!(
+                        reason,
+                        "Invalid LSP initialization options. Skipping npm registry lookups"
+                    );
+                    // A reset may drop explicitly configured private registry routes.
+                    let mut config = Config::default();
+                    config.registries.npm.project =
+                        crate::config::ProjectNpmRegistries::unavailable();
+                    (config, false)
+                }
+            };
+        // Only use a local workspace root. Never search ancestor directories.
+        let root = params.root_uri.as_ref().or_else(|| {
+            params
+                .workspace_folders
+                .as_ref()?
+                .first()
+                .map(|folder| &folder.uri)
+        });
+        if valid_settings && let Some(root) = root.and_then(|uri| uri.to_file_path().ok()) {
+            crate::auth::npmrc::apply_project(&root, &mut config.registries.npm).await;
+        }
+        crate::auth::npmrc::log_default_route(&config.registries.npm);
 
         // Register token providers from npm scoped registry config
         for (scope, scoped_config) in &config.registries.npm.scoped {
-            if let Some(auth) = &scoped_config.auth
+            if let Some(url) = crate::config::nonblank_url(&scoped_config.url)
+                && let Some(auth) = &scoped_config.auth
                 && auth.is_configured()
             {
                 if let Some(token) = auth.get_token() {
                     let provider = Arc::new(EnvTokenProvider::new(token.clone()));
-                    self.token_manager
-                        .register(scoped_config.url.clone(), provider)
-                        .await;
+                    self.token_manager.register(url.to_owned(), provider).await;
                     tracing::info!(
-                        "Registered auth provider for npm scope @{scope} -> {} (token: {})",
-                        scoped_config.url,
+                        "Registered auth provider for npm scope @{scope} (token: {})",
                         fmt_redact_token(&token)
                     );
                 } else {
@@ -1651,10 +1686,7 @@ impl LanguageServer for DepsyBackend {
             );
             let mut registry = self.npm_registry.write().await;
             *registry = new_npm_registry;
-            tracing::info!(
-                "npm registry configured with base URL: {}",
-                config.registries.npm.url
-            );
+            tracing::info!("npm registry configured");
         }
 
         // Reconfigure Maven Central registry with custom base URL if provided
@@ -3195,7 +3227,7 @@ mod tests {
         *backend.npm_registry.write().await = NpmRegistry::with_client_and_config(
             Arc::clone(&backend.http_client),
             &NpmRegistryConfig {
-                url: registry.uri(),
+                url: Some(registry.uri()),
                 ..Default::default()
             },
         );
@@ -3225,6 +3257,142 @@ mod tests {
         .await
         .expect("the slow package was never requested from the mock registry");
         pass
+    }
+
+    #[tokio::test]
+    async fn initialize_applies_project_npmrc_to_client_and_cache_keys() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "registry=https://project.example/npm/\n@tools:registry=https://tools.example/\n@broken:registry=\n",
+        ).unwrap();
+        let folder = WorkspaceFolder {
+            uri: Url::from_directory_path(root.path()).unwrap(),
+            name: "project".into(),
+        };
+        for url in [None, Some(""), Some("   "), Some(DEFAULT_NPM_REGISTRY_URL)] {
+            let explicit = url == Some(DEFAULT_NPM_REGISTRY_URL);
+            let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+            let backend = service.inner();
+            let mut options = serde_json::json!({
+                "advisory_cache": { "enabled": false },
+                "security": { "enabled": false }
+            });
+            if let Some(url) = url {
+                options["registries"] = serde_json::json!({"npm": {"url": url}});
+            }
+            backend
+                .initialize(InitializeParams {
+                    workspace_folders: Some(vec![folder.clone()]),
+                    initialization_options: Some(options),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let registries = configured_registries(&backend.config);
+            let default = if explicit {
+                DEFAULT_NPM_REGISTRY_URL
+            } else {
+                "https://project.example/npm"
+            };
+            assert_eq!(registries.npm.url_for("demo").url(), Some(default));
+            assert_eq!(
+                registries.npm.url_for("@tools/demo").url(),
+                Some("https://tools.example")
+            );
+            assert_eq!(
+                cache_key_for(&registries, FileType::Npm, "demo", None)
+                    == FileType::Npm.cache_key("demo"),
+                explicit
+            );
+            let err = backend
+                .npm_registry
+                .read()
+                .await
+                .get_version_info("@broken/demo")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(".npmrc"));
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_uses_root_uri_before_the_first_workspace_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".npmrc"), "registry=https://root.example/").unwrap();
+        std::fs::write(
+            other.path().join(".npmrc"),
+            "registry=https://other.example/",
+        )
+        .unwrap();
+        let root_uri = Url::from_directory_path(root.path()).unwrap();
+        let folders = vec![WorkspaceFolder {
+            uri: Url::from_directory_path(other.path()).unwrap(),
+            name: "other".into(),
+        }];
+
+        for workspace_folders in [None, Some(folders)] {
+            let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+            let backend = service.inner();
+            backend
+                .initialize(InitializeParams {
+                    root_uri: Some(root_uri.clone()),
+                    workspace_folders,
+                    initialization_options: Some(serde_json::json!({
+                        "advisory_cache": {"enabled": false},
+                        "security": {"enabled": false}
+                    })),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let registries = configured_registries(&backend.config);
+            assert_eq!(
+                registries.npm.url_for("demo").url(),
+                Some("https://root.example")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_initialization_options_do_not_route_private_names_to_npmjs() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "registry=https://project.example/npm/",
+        )
+        .unwrap();
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        backend
+            .initialize(InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: Url::from_directory_path(root.path()).unwrap(),
+                    name: "project".into(),
+                }]),
+                initialization_options: Some(serde_json::json!({
+                    "registries": {"npm": {"url": "https://private.example/npm/"}},
+                    "security": {"enabled": "invalid"}
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let registries = configured_registries(&backend.config);
+        for name in ["private-package", "@private/package"] {
+            assert_eq!(
+                registries.npm.url_for(name),
+                crate::config::NpmRoute::Blocked
+            );
+            assert_ne!(
+                cache_key_for(&registries, FileType::Npm, name, None),
+                FileType::Npm.cache_key(name)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3835,7 +4003,8 @@ mod tests {
                     "show_diagnostics": show_diagnostics,
                     "min_severity": min_severity,
                 },
-            })));
+            })))
+            .unwrap();
             assert_eq!(
                 single_hint_label(backend, &uri).await.as_deref(),
                 Some(expected)
@@ -3939,7 +4108,8 @@ mod tests {
             *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
                 "diagnostics": { "inline": inline, "enabled": diagnostics },
                 "deprecated": { "show_diagnostics": deprecation_diagnostics },
-            })));
+            })))
+            .unwrap();
             cache_hint_document(
                 backend,
                 &uri,
@@ -4374,7 +4544,7 @@ mod tests {
 
     fn registries_with(npm_url: &str, maven_url: &str) -> RegistriesConfig {
         let mut registries = RegistriesConfig::default();
-        registries.npm.url = npm_url.to_string();
+        registries.npm.url = Some(npm_url.to_string());
         registries.maven.url = maven_url.to_string();
         registries
     }
@@ -4852,10 +5022,10 @@ my-fork = { git = "https://example.com/my-fork.git", registry = "corp" }
             registry_serving("2.0.0").await,
         );
         let (first, _first_socket) = project_sharing(&shared, |config| {
-            config.registries.npm.url = first_registry.uri();
+            config.registries.npm.url = Some(first_registry.uri());
         });
         let (second, _second_socket) = project_sharing(&shared, |config| {
-            config.registries.npm.url = second_registry.uri();
+            config.registries.npm.url = Some(second_registry.uri());
         });
 
         // When both look up the same package

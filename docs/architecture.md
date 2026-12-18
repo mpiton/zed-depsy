@@ -295,7 +295,7 @@ There is no HTTP-level cache. Caching happens at the application layer (see [§7
 |---|---|---|
 | `crates_io.rs` | crates.io | Used for the canonical cargo registry. |
 | `cargo_sparse.rs` | Alternative cargo registries (sparse index) | Per-registry instances stored in `cargo_custom_registries: DashMap<String, Arc<…>>`. |
-| `npm.rs` | npm | Behind `RwLock` to allow runtime reconfiguration of registry URL via `.npmrc`. |
+| `npm.rs` | npm | At initialization the HTTP client and cache keys use the same registry resolver for LSP settings and project `.npmrc` mappings. |
 | `pypi.rs` | PyPI | JSON API. |
 | `go_proxy.rs` | proxy.golang.org | Honours `GOPROXY` env. |
 | `packagist.rs` | Packagist (PHP) | |
@@ -458,7 +458,7 @@ The provider functions are unit-testable in isolation — they accept any `impl 
 
 ## 10. Authentication & Private Registries
 
-> **Status — two parallel paths.** Production auth flows through **direct config injection** today: tokens from LSP config and `~/.cargo/credentials.toml` (parsed by `cargo_credentials::parse_credentials_content`, a plain `pub fn`) are fed into `CargoSparseRegistry::with_client_and_config`, and npm registry config tokens are fed into `NpmRegistry::with_client_and_config` — both build `Authorization: Bearer …` headers at construction time. The **`TokenProviderManager` dynamic-dispatch path** (the `TokenProvider` trait + longest-prefix lookup described below) is structurally complete and instantiated in `DepsyBackend`, but `TokenProviderManager::get_auth_headers` and the `.npmrc` parsers (`parse_token_from_content`, `parse_registry_from_content`, `extract_auth_token`, `resolve_env_var`) are still `#[cfg(test)]`-gated — they are the planned mechanism for runtime-resolved per-request auth (e.g. matching a request URL against many registered scopes), which lands in a follow-up. See [Private Registries]({% link registries/private.md %}) for user-facing setup.
+> **Status — two parallel paths.** Production auth flows through **direct config injection** today: tokens from LSP config and `~/.cargo/credentials.toml` (parsed by `cargo_credentials::parse_credentials_content`, a plain `pub fn`) are fed into `CargoSparseRegistry::with_client_and_config`, and npm registry config tokens are fed into `NpmRegistry::with_client_and_config` — both build `Authorization: Bearer …` headers at construction time. The **`TokenProviderManager` dynamic-dispatch path** (the `TokenProvider` trait + longest-prefix lookup described below) is structurally complete and instantiated in `DepsyBackend`, but `TokenProviderManager::get_auth_headers` and the `.npmrc` token helpers (`parse_token_from_content`, `extract_auth_token`, `resolve_env_var`) are still `#[cfg(test)]`-gated — they are the planned mechanism for runtime-resolved per-request auth (e.g. matching a request URL against many registered scopes), which lands in a follow-up. See [Private Registries]({% link registries/private.md %}) for user-facing setup.
 
 ### `TokenProvider` trait
 
@@ -484,9 +484,10 @@ Two safety properties enforced at registration:
 | Parser | Source | Status |
 |---|---|---|
 | `parse_credentials_content` | `~/.cargo/credentials.toml` (`[registries.<name>].token`) | Plain `pub fn`, ready to use; production file I/O integration pending. |
-| `parse_token_from_content`, `parse_registry_from_content`, `extract_auth_token`, `resolve_env_var` | `.npmrc` (env-var expansion supported) | All `#[cfg(test)]`-gated; not yet wired. |
+| `parse_registries` | Workspace `.npmrc` | `apply_project` loads default and scoped HTTPS registry URLs at LSP startup. Explicit LSP settings take precedence. An unreadable, non-regular or oversized file (over 1 MiB) blocks lookups that could depend on an unavailable project mapping. Project URLs use a same-origin HTTPS redirect policy and a 48 MiB metadata limit. Invalid initialization options block npm registry lookups to keep dropped private routes from falling back to the public registry. |
+| `parse_token_from_content`, `extract_auth_token`, `resolve_env_var` | `.npmrc` | Token parsing and environment expansion remain test-only. |
 
-Both modules live under `depsy-lsp/src/auth/`. They are deliberately small and side-effect-free so they can be exercised by unit tests without touching the filesystem.
+Both modules live under `depsy-lsp/src/auth/`. The parsers accept text so unit tests can exercise them independently of file I/O.
 
 ## 11. Key Design Decisions
 

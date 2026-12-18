@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hover details and Project Diagnostics. To show inline diagnostics, enable
   `diagnostics.inline.enabled` in Zed.
 
+- The language server reads default and scoped npm registry URLs from the
+  workspace root `.npmrc` at startup. Use literal HTTPS URLs and a regular UTF-8
+  file of at most 1 MiB. Invalid mappings skip lookups for the affected packages.
+  Depsy skips lookups that could depend on an unreadable project file. Non-blank
+  explicit registry URLs take precedence. Tokens configured for an explicit
+  scoped registry apply only to requests using that registry URL. Depsy ignores
+  `.npmrc` authentication entries and environment substitutions. Restart the
+  language server after editing the file.
+
 - Set `inlay_hints.show_version_breakdown` to `true` to show clickable latest,
   major, minor and patch targets for npm `package.json`. The option defaults to
   `false`. Each click updates the selected dependency declaration.
@@ -22,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Version hints now request right padding to separate them from trailing punctuation.
+
+- Invalid LSP initialization options now pause npm lookups until the settings
+  are corrected. This prevents a discarded private registry setting from
+  sending package names to npmjs.org.
 
 ### Fixed
 

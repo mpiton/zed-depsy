@@ -25,17 +25,47 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn create_shared_client() -> anyhow::Result<Arc<Client>> {
-    let client = Client::builder()
+fn registry_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .user_agent(USER_AGENT)
         .timeout(DEFAULT_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(10)
         .tcp_keepalive(Duration::from_secs(60))
-        .build()?;
+}
 
-    Ok(Arc::new(client))
+pub fn create_shared_client() -> anyhow::Result<Arc<Client>> {
+    Ok(Arc::new(registry_client_builder().build()?))
+}
+
+fn allowed_project_redirect(initial: &url::Url, target: &url::Url) -> bool {
+    initial.scheme() == "https"
+        && target.scheme() == "https"
+        && initial.host() == target.host()
+        && initial.port_or_known_default() == target.port_or_known_default()
+        && target.username().is_empty()
+        && target.password().is_none()
+}
+
+/// Prevent a workspace-selected npm registry from redirecting to a new origin.
+pub(crate) fn create_project_npm_client() -> anyhow::Result<Client> {
+    Ok(registry_client_builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("Too many npm registry redirects")
+            } else if attempt
+                .previous()
+                .first()
+                .is_some_and(|initial| allowed_project_redirect(initial, attempt.url()))
+            {
+                attempt.follow()
+            } else {
+                attempt.error("Project npm registry redirects must stay on the same HTTPS origin")
+            }
+        }))
+        .build()?)
 }
 
 #[cfg(test)]
@@ -50,6 +80,25 @@ mod tests {
     use crate::registries::pub_dev::PubDevRegistry;
     use crate::registries::pypi::PyPiRegistry;
     use crate::registries::rubygems::RubyGemsRegistry;
+
+    #[test]
+    fn project_npm_redirects_stay_on_the_original_https_origin() {
+        let initial = url::Url::parse("https://packages.example/api/npm/pkg").unwrap();
+        for (target, allowed) in [
+            ("https://packages.example/metadata/pkg", true),
+            ("https://packages.example:443/metadata/pkg", true),
+            ("http://packages.example/metadata/pkg", false),
+            ("https://mirror.example/metadata/pkg", false),
+            ("https://packages.example:8443/metadata/pkg", false),
+            ("https://user@packages.example/metadata/pkg", false),
+        ] {
+            assert_eq!(
+                allowed_project_redirect(&initial, &url::Url::parse(target).unwrap()),
+                allowed,
+                "{target}"
+            );
+        }
+    }
 
     #[test]
     fn test_create_shared_client() {

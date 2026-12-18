@@ -470,7 +470,7 @@ mod tests {
             let mut config = crate::config::Config::default();
             config.advisory_cache.enabled = false;
             config.security.enabled = false;
-            config.registries.npm.url = url;
+            config.registries.npm.url = Some(url);
             DepsyBackend::with_parts(client, None, crate::cache::HybridCache::in_memory(), config)
         });
         let backend = service.inner();

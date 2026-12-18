@@ -536,6 +536,30 @@ pub struct InitOptionsError {
     pub reason: &'static str,
 }
 
+impl InitOptionsError {
+    fn from_serde(error: &serde_path_to_error::Error<serde_json::Error>) -> Self {
+        // The serde message quotes the offending value. Keep its kind only.
+        let message = error.inner().to_string();
+        let mut option = error.path().to_string();
+        let reason = if let Some(field) = message
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next())
+        {
+            // serde reports a missing field at its parent. The field name
+            // comes from the config types, not from the user. The parent is
+            // never the root, which has no required field.
+            option.push('.');
+            option.push_str(field);
+            "missing required option"
+        } else if message.starts_with("invalid type") {
+            "unexpected option type"
+        } else {
+            "invalid option value"
+        };
+        Self { option, reason }
+    }
+}
+
 impl Config {
     /// Parse initialization options. The caller decides how to handle invalid settings.
     ///
@@ -545,32 +569,8 @@ impl Config {
     pub fn from_init_options(options: Option<serde_json::Value>) -> Result<Self, InitOptionsError> {
         match options {
             None | Some(serde_json::Value::Null) => Ok(Self::default()),
-            Some(value) => serde_path_to_error::deserialize(value).map_err(|error| {
-                // The serde message quotes the offending value. Keep its kind only.
-                let message = error.inner().to_string();
-                let reason = if message.starts_with("invalid type") {
-                    "unexpected option type"
-                } else if message.starts_with("missing field") {
-                    "missing required option"
-                } else {
-                    "invalid option value"
-                };
-                let mut option = error.path().to_string();
-                // serde reports a missing field at its parent. The field name
-                // comes from the config types, not from the user.
-                if let Some(field) = message
-                    .strip_prefix("missing field `")
-                    .and_then(|rest| rest.split('`').next())
-                {
-                    if option == "." {
-                        option.clear();
-                    } else {
-                        option.push('.');
-                    }
-                    option.push_str(field);
-                }
-                InitOptionsError { option, reason }
-            }),
+            Some(value) => serde_path_to_error::deserialize(value)
+                .map_err(|error| InitOptionsError::from_serde(&error)),
         }
     }
 }
@@ -814,6 +814,17 @@ mod tests {
             "registries.cargo.registries.private.index_url"
         );
         assert_eq!(error.reason, "missing required option");
+
+        let error =
+            Config::from_init_options(Some(json!({"cache": {"debounce_ms": -1}}))).unwrap_err();
+        assert_eq!(error.option, "cache.debounce_ms");
+        assert_eq!(error.reason, "invalid option value");
+        assert!(!error.to_string().contains("-1"), "{error}");
+
+        let error = Config::from_init_options(Some(json!("s3cr3t-value"))).unwrap_err();
+        assert_eq!(error.option, ".");
+        assert_eq!(error.reason, "unexpected option type");
+        assert!(!error.to_string().contains("s3cr3t"), "{error}");
     }
 
     #[test]

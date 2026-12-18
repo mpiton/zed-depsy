@@ -814,13 +814,16 @@ mod tests {
             ..Default::default()
         };
         let previous = std::env::var_os(VARIABLE);
-        // SAFETY: serial_test ensures this test runs exclusively, preventing race conditions
+        // SAFETY: `#[serial]` excludes the other tests that change the environment, and
+        // no other test uses this variable. Tests without `#[serial]` can still read the
+        // environment from other threads. That residual race is accepted here, as in
+        // the `auth/npmrc.rs` tests.
         unsafe {
             std::env::set_var(VARIABLE, "test-token");
         }
         let registry =
             NpmRegistry::with_client_and_config(create_shared_client().unwrap(), &config);
-        // SAFETY: serial_test ensures this test runs exclusively, preventing race conditions
+        // SAFETY: same as the `set_var` call above.
         unsafe {
             match previous {
                 Some(value) => std::env::set_var(VARIABLE, value),

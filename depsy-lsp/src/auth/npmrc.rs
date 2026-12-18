@@ -184,62 +184,85 @@ pub(crate) fn log_default_route(config: &NpmRegistryConfig) {
     }
 }
 
-/// Loggable route of one scope named in the project .npmrc.
+/// Loggable line about the scoped routes of the project .npmrc.
 ///
-/// Carries the registry host only. The URL path can identify a private repository.
+/// Carries the registry host and port only. The URL path can identify a private repository.
 #[derive(Debug, PartialEq, Eq)]
-enum ScopedRouteLog {
+enum ScopedRouteLog<'a> {
     /// An explicit LSP setting overrides the project route.
-    Settings(Option<String>),
-    Project(Option<String>),
-    Blocked,
+    Settings {
+        scope: &'a str,
+        host: Option<String>,
+    },
+    Project {
+        scope: &'a str,
+        host: Option<String>,
+    },
+    Blocked {
+        scope: &'a str,
+    },
+    /// Scopes without a registry mapping are blocked.
+    UnmappedBlocked,
 }
 
+/// Host of a registry URL, with its port when the URL sets one.
 fn registry_host(url: &str) -> Option<String> {
-    Url::parse(url).ok()?.host_str().map(str::to_owned)
+    let url = Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
 }
 
-fn scoped_route_logs(config: &NpmRegistryConfig) -> Vec<(&str, ScopedRouteLog)> {
-    let mut logs: Vec<_> = config
-        .project
-        .scoped
-        .keys()
-        .filter_map(|scope| {
-            let log = match config.scoped_route(scope)? {
-                NpmRoute::Explicit(url) => ScopedRouteLog::Settings(registry_host(url)),
-                NpmRoute::Project(url) => ScopedRouteLog::Project(registry_host(url)),
-                NpmRoute::Blocked => ScopedRouteLog::Blocked,
-                NpmRoute::BuiltIn => return None,
-            };
-            Some((scope.as_str(), log))
+fn scoped_route_logs(config: &NpmRegistryConfig) -> Vec<ScopedRouteLog<'_>> {
+    let mut scopes: Vec<&str> = config.project.scoped.keys().map(String::as_str).collect();
+    scopes.sort_unstable();
+    let mut logs: Vec<_> = scopes
+        .into_iter()
+        .filter_map(|scope| match config.scoped_route(scope)? {
+            NpmRoute::Explicit(url) => Some(ScopedRouteLog::Settings {
+                scope,
+                host: registry_host(url),
+            }),
+            NpmRoute::Project(url) => Some(ScopedRouteLog::Project {
+                scope,
+                host: registry_host(url),
+            }),
+            NpmRoute::Blocked => Some(ScopedRouteLog::Blocked { scope }),
+            NpmRoute::BuiltIn => None,
         })
         .collect();
-    logs.sort_unstable_by_key(|(scope, _)| *scope);
+    if config.project.block_unmapped_scopes {
+        logs.push(ScopedRouteLog::UnmappedBlocked);
+    }
     logs
 }
 
 /// Log the route of each scope from the project .npmrc, so that a missing
 /// version of a scoped package can be traced to its registry.
 pub(crate) fn log_scoped_routes(config: &NpmRegistryConfig) {
-    for (scope, log) in scoped_route_logs(config) {
+    for log in scoped_route_logs(config) {
         match log {
-            ScopedRouteLog::Settings(host) => {
+            ScopedRouteLog::Settings { scope, host } => {
                 tracing::info!(scope, host, "Using a scoped npm registry from LSP settings");
             }
-            ScopedRouteLog::Project(host) => {
+            ScopedRouteLog::Project { scope, host } => {
                 tracing::info!(
                     scope,
                     host,
                     "Using a scoped npm registry from project .npmrc"
                 );
             }
-            ScopedRouteLog::Blocked => {
+            ScopedRouteLog::Blocked { scope } => {
                 tracing::warn!(scope, "npm registry lookups are blocked for the scope");
             }
+            ScopedRouteLog::UnmappedBlocked => {
+                tracing::warn!(
+                    "npm registry lookups are blocked for scopes without a registry mapping"
+                );
+            }
         }
-    }
-    if config.project.block_unmapped_scopes {
-        tracing::warn!("npm registry lookups are blocked for scopes without a registry mapping");
     }
 }
 
@@ -554,31 +577,60 @@ _authToken=ignored
     fn scoped_route_logs_name_scope_kind_and_host_only() {
         let mut npm = npmrc(concat!(
             "@tools:registry=https://tools.example/api/npm/private/\n",
+            "@ported:registry=https://tools.example:8443/api/npm/other/\n",
             "@broken:registry=http://insecure.example/\n",
             "@manual:registry=https://project.example/\n",
+            "@opaque:registry=https://project.example/\n",
         ));
-        npm.scoped.insert(
-            "@manual".into(),
-            NpmScopedConfig {
-                url: "https://manual.example/secret-path".into(),
-                auth: None,
+        for (scope, url) in [
+            ("@manual", "https://manual.example/secret-path"),
+            ("@opaque", "not a url"),
+        ] {
+            npm.scoped.insert(
+                scope.into(),
+                NpmScopedConfig {
+                    url: url.into(),
+                    auth: None,
+                },
+            );
+        }
+        let expected = [
+            ScopedRouteLog::Blocked { scope: "broken" },
+            ScopedRouteLog::Settings {
+                scope: "manual",
+                host: Some("manual.example".into()),
             },
-        );
+            ScopedRouteLog::Settings {
+                scope: "opaque",
+                host: None,
+            },
+            ScopedRouteLog::Project {
+                scope: "ported",
+                host: Some("tools.example:8443".into()),
+            },
+            ScopedRouteLog::Project {
+                scope: "tools",
+                host: Some("tools.example".into()),
+            },
+        ];
+        assert_eq!(scoped_route_logs(&npm), expected);
+        assert!(scoped_route_logs(&NpmRegistryConfig::default()).is_empty());
+    }
+
+    #[test]
+    fn scoped_route_logs_report_blocked_unmapped_scopes() {
+        let mut npm = npmrc("@tools:registry=https://tools.example/\n");
+        npm.project.block_unmapped_scopes = true;
         assert_eq!(
             scoped_route_logs(&npm),
             [
-                ("broken", ScopedRouteLog::Blocked),
-                (
-                    "manual",
-                    ScopedRouteLog::Settings(Some("manual.example".into()))
-                ),
-                (
-                    "tools",
-                    ScopedRouteLog::Project(Some("tools.example".into()))
-                ),
+                ScopedRouteLog::Project {
+                    scope: "tools",
+                    host: Some("tools.example".into()),
+                },
+                ScopedRouteLog::UnmappedBlocked,
             ]
         );
-        assert!(scoped_route_logs(&NpmRegistryConfig::default()).is_empty());
     }
 
     #[tokio::test]

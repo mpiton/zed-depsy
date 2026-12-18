@@ -79,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for an unset variable. A scoped token that is not a valid HTTP header value
   now logs a warning too.
 
+- Two npm scoped registries that share a URL and configure different tokens
+  no longer send a token that changes from one server start to the next
+  ([#463](https://github.com/mpiton/zed-depsy/issues/463)). The token of the
+  first scope in ascending order of the scope name as written in the settings
+  is sent, among the entries with a usable token, and a warning names the
+  overridden scope.
+
 - npm packages no longer show `? Unknown` when the registry returns a value
   that is not a string in the package `time` metadata, such as
   `"unpublished": null` from JFrog Artifactory

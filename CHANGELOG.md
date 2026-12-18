@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.npmrc` authentication entries and environment substitutions. Restart the
   language server after editing the file.
 
+- Set `registries.npm.auth` to authenticate the default npm registry with a
+  token read from an environment variable. It requires a non-blank HTTPS
+  `registries.npm.url`: Depsy sends no token to a default registry chosen only
+  by the project `.npmrc`. When a scoped entry configures a token for the same
+  registry URL, `registries.npm.auth` takes precedence and a warning names the
+  overridden scope. This also holds when its variable is unset or blank, or its
+  token is not a valid header value: Depsy then sends no token to that URL.
+
 - Set `inlay_hints.show_version_breakdown` to `true` to show clickable latest,
   major, minor and patch targets for npm `package.json`. The option defaults to
   `false`. Each click updates the selected dependency declaration.
@@ -65,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version hints. Setting `security.show_diagnostics` to `false` suppresses
   direct and transitive vulnerability diagnostics. Both options apply in all
   inline modes.
+
+- A blank token variable of an npm scoped registry no longer sends an empty
+  `Authorization: Bearer` header. Depsy logs a warning and sends no token, as
+  for an unset variable. A scoped token that is not a valid HTTP header value
+  now logs a warning too.
 
 - npm packages no longer show `? Unknown` when the registry returns a value
   that is not a string in the package `time` metadata, such as

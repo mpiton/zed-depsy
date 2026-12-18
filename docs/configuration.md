@@ -282,7 +282,7 @@ Here `@tools/cli` uses the scoped registry and `react` uses the default. A non-b
 
 Use a regular UTF-8 file of at most 1 MiB and literal HTTPS URLs. Depsy skips lookups for invalid mappings. If a scope key is malformed and Depsy cannot identify the scope, it skips lookups for scoped packages with no specific mapping. If the file exists but cannot be read, explicitly mapped scopes and the explicit default for unscoped packages remain available. Registry URLs read from the workspace allow redirects only on the same HTTPS origin and limit package metadata responses to 48 MiB.
 
-Configure authentication with an explicit HTTPS URL and an environment token under `registries.npm.scoped.<scope>`. The token applies to requests using that same registry URL, including unscoped packages when their default resolves to it. An auth-only entry cannot attach a token to a project-selected URL. There is currently no authentication field for the default registry.
+Configure authentication with an explicit HTTPS URL and an environment token, under `registries.npm` for the default registry or under `registries.npm.scoped.<scope>` for a scope. The token applies to every request using that same registry URL, scoped or not. An auth-only entry cannot attach a token to a project-selected URL: `registries.npm.auth` without a non-blank `registries.npm.url` is ignored with a warning, even when `.npmrc` sets a default registry. When `registries.npm.auth` and a scoped entry configure a token for the same registry URL, the token of `registries.npm.auth` is sent and a warning names the overridden scope. If a token variable is unset or blank, Depsy logs a warning and sends no token; an unset `registries.npm.auth` variable does not fall back to the scoped token for that URL.
 
 Depsy ignores authentication entries in `.npmrc` and does not expand environment variables or search parent, nested or user-level configuration files. Restart the language server after editing `.npmrc`. Registry selection does not change OSV queries.
 
@@ -293,6 +293,7 @@ At startup, the Depsy logs list each scope mapped in `.npmrc` with the source of
 | Option | Type | Description |
 |--------|------|-------------|
 | `registries.npm.url` | string | Explicit default registry URL. Omit it or use an empty string to read the project default. |
+| `registries.npm.auth` | object | Token for the explicit default registry: `{ "type": "env", "variable": "<NAME>" }`. Requires an HTTPS `registries.npm.url`. |
 | `registries.npm.scoped` | object | Scoped registry configuration |
 
 **Example:**
@@ -451,7 +452,7 @@ any of them; they exist for advanced configuration and tests.
 | `RUST_LOG` | `tracing-subscriber` | Log filter (e.g. `debug`, `depsy_lsp=trace`). |
 | `OSV_ENDPOINT` | `depsy-lsp scan` | Override the OSV.dev base URL for vulnerability queries. Honored only by the `scan` subcommand (see `depsy-lsp/src/main.rs::run_scan`); `profile-parse`, `profile-registry`, and `profile-full` construct `OsvClient::default()` directly and ignore this variable. Used by the integration test harness to point at a local mock server; can also be set to a private OSV-compatible mirror. |
 | `CARGO_HOME` | Cargo registry auth resolver | Standard Cargo variable. When set, the LSP reads `${CARGO_HOME}/credentials.toml` instead of `~/.cargo/credentials.toml` to discover alternative registry tokens. |
-| `<TOKEN_VAR>` (e.g. `GITHUB_TOKEN`, `COMPANY_NPM_TOKEN`) | `EnvTokenProvider` in `src/auth/mod.rs` | Read at LSP startup for every registry whose settings declare `"auth": { "type": "env", "variable": "<NAME>" }` (Cargo alternative registries and npm scoped registries — see the configuration examples above). The variable name is whatever the JSON references; there are no hardcoded names. Depsy reads registry URLs from the project `.npmrc`. Token parsing and `${VAR}` expansion in that file remain test-only. |
+| `<TOKEN_VAR>` (e.g. `GITHUB_TOKEN`, `COMPANY_NPM_TOKEN`) | `EnvTokenProvider` in `src/auth/mod.rs` | Read at LSP startup for every registry whose settings declare `"auth": { "type": "env", "variable": "<NAME>" }` (Cargo alternative registries, the npm default registry through `registries.npm.auth`, and npm scoped registries — see the configuration examples above). The variable name is whatever the JSON references; there are no hardcoded names. Depsy reads registry URLs from the project `.npmrc`. Token parsing and `${VAR}` expansion in that file remain test-only. |
 
 #### Example — pointing `scan` at a mock OSV server
 

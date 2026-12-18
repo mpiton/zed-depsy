@@ -381,6 +381,9 @@ pub struct NpmRegistryConfig {
     /// Explicit default registry URL. A blank or missing URL leaves it unset.
     #[serde(deserialize_with = "nonblank_npm_url")]
     pub url: Option<String>,
+    /// Authentication for the explicit default `url`. Ignored without one, so
+    /// that the workspace `.npmrc` never chooses the host that gets the token.
+    pub auth: Option<AuthConfig>,
     /// Scope-specific registry configurations (scope name without @)
     pub scoped: HashMap<String, NpmScopedConfig>,
     /// Resolved only from the current workspace at startup.

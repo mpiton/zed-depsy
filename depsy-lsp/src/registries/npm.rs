@@ -212,6 +212,12 @@ impl NpmRegistry {
                 if let Some(headers) = bearer_headers(&token) {
                     auth_headers.insert(key, headers);
                     tracing::info!(scope, token = %fmt_redact_token(&token), "Configured npm authentication");
+                } else {
+                    tracing::warn!(
+                        scope,
+                        variable = auth.variable,
+                        "npm registry token is not a valid HTTP header value, no token is sent"
+                    );
                 }
             } else {
                 tracing::warn!(

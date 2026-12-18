@@ -76,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A blank token variable of an npm scoped registry no longer sends an empty
   `Authorization: Bearer` header. Depsy logs a warning and sends no token, as
-  for an unset variable.
+  for an unset variable. A scoped token that is not a valid HTTP header value
+  now logs a warning too.
 
 - npm packages no longer show `? Unknown` when the registry returns a value
   that is not a string in the package `time` metadata, such as

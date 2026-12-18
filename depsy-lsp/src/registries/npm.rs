@@ -73,6 +73,7 @@ use super::http_client::{create_project_npm_client, create_shared_client};
 use super::version_utils::is_prerelease_npm;
 use super::{Registry, VersionInfo};
 use crate::auth::fmt_redact_token;
+use crate::auth::npmrc::registry_host;
 use crate::config::{AuthConfig, NpmRegistryConfig, NpmRoute, nonblank_url};
 use crate::registries::url_sanitizer::{sanitize_external_url, sanitize_repo_url};
 
@@ -150,6 +151,137 @@ fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>
     Some((key, Some(headers)))
 }
 
+/// Scoped entry whose token is not sent, because an earlier scope claims the URL.
+#[derive(Debug, PartialEq)]
+struct ScopedTokenConflict<'a> {
+    winner: &'a str,
+    loser: &'a str,
+    /// Host, plus the port when it is not the default one. Never the URL path, which
+    /// can identify a private repository.
+    host: Option<String>,
+}
+
+/// Scoped entry with a usable token for the registry URL behind `key`.
+#[derive(Debug)]
+struct ScopedCandidate<'a> {
+    scope: &'a str,
+    key: String,
+    token: String,
+    headers: HeaderMap,
+}
+
+/// Picks one candidate per registry URL.
+///
+/// The first candidate for a URL wins, so the caller passes them in priority
+/// order, and the winners keep that order. A later candidate for the same URL
+/// with a different token is reported as a conflict; the same token is not.
+fn pick_scoped_tokens<'a>(
+    candidates: impl IntoIterator<Item = ScopedCandidate<'a>>,
+) -> (Vec<ScopedCandidate<'a>>, Vec<ScopedTokenConflict<'a>>) {
+    let mut winners: Vec<ScopedCandidate<'a>> = Vec::new();
+    let mut conflicts = Vec::new();
+    for candidate in candidates {
+        match winners.iter().find(|winner| winner.key == candidate.key) {
+            Some(winner) => {
+                if winner.token != candidate.token {
+                    conflicts.push(ScopedTokenConflict {
+                        winner: winner.scope,
+                        loser: candidate.scope,
+                        host: registry_host(&candidate.key),
+                    });
+                }
+            }
+            None => winners.push(candidate),
+        }
+    }
+    (winners, conflicts)
+}
+
+/// Bearer headers of the scoped entries, one per registry URL key.
+///
+/// `default_key` is the URL claimed by `registries.npm.auth`: a scoped entry
+/// for that URL is skipped. A warning reports each entry whose token is not
+/// sent.
+fn scoped_auth(config: &NpmRegistryConfig, default_key: Option<&str>) -> Vec<(String, HeaderMap)> {
+    // Sorted so that the scope that wins a shared URL does not depend on
+    // the map iteration order.
+    let mut scoped: Vec<_> = config.scoped.iter().collect();
+    scoped.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let mut candidates = Vec::new();
+    for (scope, cfg) in scoped {
+        let Some(registry_url) = nonblank_url(&cfg.url) else {
+            // A token without an explicit URL must not be bound to a workspace-selected host.
+            continue;
+        };
+        let Some(auth) = cfg.auth.as_ref().filter(|auth| auth.is_configured()) else {
+            continue;
+        };
+        let name = scope.trim();
+        if config.scoped_url(name.strip_prefix('@').unwrap_or(name)) != Some(registry_url) {
+            // Another spelling of the scope routes its packages elsewhere,
+            // so this entry must not claim a token for its own URL.
+            tracing::warn!(
+                scope,
+                "npm scope entry is shadowed by another spelling of the same scope, its token is not used"
+            );
+            continue;
+        }
+        let Some(key) = auth_key(registry_url) else {
+            tracing::warn!(
+                scope,
+                "npm authentication requires an explicit HTTPS registry URL"
+            );
+            continue;
+        };
+        if default_key == Some(key.as_str()) {
+            tracing::warn!(
+                scope,
+                "npm scope authentication is overridden by registries.npm.auth for the same registry URL"
+            );
+            continue;
+        }
+        let Some(token) = nonblank_token(auth) else {
+            tracing::warn!(
+                scope,
+                variable = auth.variable,
+                "npm registry token variable is unset or blank, the scoped entry is skipped"
+            );
+            continue;
+        };
+        let Some(headers) = bearer_headers(&token) else {
+            tracing::warn!(
+                scope,
+                variable = auth.variable,
+                "npm registry token is not a valid HTTP header value, the scoped entry is skipped"
+            );
+            continue;
+        };
+        candidates.push(ScopedCandidate {
+            scope: scope.as_str(),
+            key,
+            token,
+            headers,
+        });
+    }
+
+    let (winners, conflicts) = pick_scoped_tokens(candidates);
+    for conflict in &conflicts {
+        tracing::warn!(
+            winner = conflict.winner,
+            loser = conflict.loser,
+            host = conflict.host.as_deref(),
+            "npm scopes configure different tokens for the same registry URL, the token of the first scope in sort order is sent"
+        );
+    }
+    winners
+        .into_iter()
+        .map(|winner| {
+            tracing::info!(scope = winner.scope, token = %fmt_redact_token(&winner.token), "Configured npm authentication");
+            (winner.key, winner.headers)
+        })
+        .collect()
+}
+
 impl NpmRegistry {
     /// Constructs an NpmRegistry with custom configuration for registry URL and scoped packages.
     ///
@@ -185,48 +317,7 @@ impl NpmRegistry {
             default_key = Some(key);
         }
 
-        for (scope, cfg) in &config.scoped {
-            let Some(registry_url) = nonblank_url(&cfg.url) else {
-                // A token without an explicit URL must not be bound to a workspace-selected host.
-                continue;
-            };
-            let Some(auth) = cfg.auth.as_ref().filter(|auth| auth.is_configured()) else {
-                continue;
-            };
-            let Some(key) = auth_key(registry_url) else {
-                tracing::warn!(
-                    scope,
-                    "npm authentication requires an explicit HTTPS registry URL"
-                );
-                continue;
-            };
-            if default_key.as_ref() == Some(&key) {
-                // Checked before the insert, so the result ignores the map iteration order.
-                tracing::warn!(
-                    scope,
-                    "npm scope authentication is overridden by registries.npm.auth for the same registry URL"
-                );
-                continue;
-            }
-            if let Some(token) = nonblank_token(auth) {
-                if let Some(headers) = bearer_headers(&token) {
-                    auth_headers.insert(key, headers);
-                    tracing::info!(scope, token = %fmt_redact_token(&token), "Configured npm authentication");
-                } else {
-                    tracing::warn!(
-                        scope,
-                        variable = auth.variable,
-                        "npm registry token is not a valid HTTP header value, no token is sent"
-                    );
-                }
-            } else {
-                tracing::warn!(
-                    scope,
-                    variable = auth.variable,
-                    "npm registry token variable is unset or blank, no token is sent"
-                );
-            }
-        }
+        auth_headers.extend(scoped_auth(config, default_key.as_deref()));
 
         Self {
             client,
@@ -1203,6 +1294,203 @@ mod tests {
             "Bearer default-token"
         );
         assert_eq!(registry.auth_headers.len(), 1);
+    }
+
+    /// Registry whose scopes each read the token variable paired with them.
+    fn registry_with_scoped_auth(
+        entries: &[(&str, &str, &str)],
+        variables: &[(&str, &str)],
+    ) -> NpmRegistry {
+        use crate::config::{AuthConfig, NpmScopedConfig};
+
+        let mut scoped = HashMap::new();
+        for (scope, url, variable) in entries {
+            scoped.insert(
+                (*scope).to_owned(),
+                NpmScopedConfig {
+                    url: (*url).to_owned(),
+                    auth: Some(AuthConfig {
+                        auth_type: "env".to_owned(),
+                        variable: (*variable).to_owned(),
+                    }),
+                },
+            );
+        }
+        let config = NpmRegistryConfig {
+            url: Some("https://packages.example/npm".to_owned()),
+            scoped,
+            ..Default::default()
+        };
+        registry_with_env(&config, variables)
+    }
+
+    const SCOPE_TOKEN_A: &str = "DEPSY_TEST_SCOPE_A_NPM_TOKEN";
+    const SCOPE_TOKEN_B: &str = "DEPSY_TEST_SCOPE_B_NPM_TOKEN";
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_auth_for_a_shared_url_uses_the_first_scope_in_sort_order() {
+        const URL: &str = "https://packages.example/npm";
+        // Many later scopes share the URL, so a result that follows the map
+        // iteration order fails almost surely, whatever the insertion order.
+        let mut entries = vec![("team-a", URL, SCOPE_TOKEN_A)];
+        let losers: Vec<String> = (0..16).map(|index| format!("team-b{index:02}")).collect();
+        entries.extend(
+            losers
+                .iter()
+                .map(|scope| (scope.as_str(), URL, SCOPE_TOKEN_B)),
+        );
+        let variables = [(SCOPE_TOKEN_A, "token-a"), (SCOPE_TOKEN_B, "token-b")];
+
+        for reversed in [false, true] {
+            if reversed {
+                entries.reverse();
+            }
+            let registry = registry_with_scoped_auth(&entries, &variables);
+
+            assert_eq!(bearer(&registry, "@team-a/demo").unwrap(), "Bearer token-a");
+            assert_eq!(
+                bearer(&registry, "@team-b00/demo").unwrap(),
+                "Bearer token-a"
+            );
+            // The default route uses the same URL.
+            assert_eq!(bearer(&registry, "demo").unwrap(), "Bearer token-a");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_auth_for_urls_differing_by_a_trailing_slash_uses_the_first_scope() {
+        let mut entries = vec![("team-a", "https://packages.example/npm/", SCOPE_TOKEN_A)];
+        let losers: Vec<String> = (0..16).map(|index| format!("team-b{index:02}")).collect();
+        entries.extend(losers.iter().map(|scope| {
+            (
+                scope.as_str(),
+                "https://packages.example/npm",
+                SCOPE_TOKEN_B,
+            )
+        }));
+        let registry = registry_with_scoped_auth(
+            &entries,
+            &[(SCOPE_TOKEN_A, "token-a"), (SCOPE_TOKEN_B, "token-b")],
+        );
+
+        assert_eq!(bearer(&registry, "@team-a/demo").unwrap(), "Bearer token-a");
+        assert_eq!(
+            bearer(&registry, "@team-b07/demo").unwrap(),
+            "Bearer token-a"
+        );
+        assert_eq!(registry.auth_headers.len(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_auth_for_a_shared_url_skips_a_scope_without_a_usable_token() {
+        const URL: &str = "https://packages.example/npm";
+        const UNSET: &str = "DEPSY_TEST_UNSET_NPM_TOKEN";
+        assert!(std::env::var_os(UNSET).is_none());
+        let entries = [
+            ("team-a", URL, UNSET),
+            ("team-b", URL, SCOPE_TOKEN_A),
+            ("team-c", URL, SCOPE_TOKEN_B),
+        ];
+        for unusable in [None, Some(""), Some("bad\ntoken")] {
+            let mut variables = vec![(SCOPE_TOKEN_A, "token-b"), (SCOPE_TOKEN_B, "token-c")];
+            variables.extend(unusable.map(|value| (UNSET, value)));
+            let registry = registry_with_scoped_auth(&entries, &variables);
+
+            assert_eq!(bearer(&registry, "@team-a/demo").unwrap(), "Bearer token-b");
+            assert_eq!(bearer(&registry, "@team-c/demo").unwrap(), "Bearer token-b");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_auth_for_a_shared_url_sorts_scope_names_byte_wise() {
+        const URL: &str = "https://shared.example/npm";
+        const OTHER_URL: &str = "https://other.example/npm";
+        // Byte order differs from the case-insensitive and the numeric order.
+        let entries = [
+            ("Zeta", URL, SCOPE_TOKEN_A),
+            ("alpha", URL, SCOPE_TOKEN_B),
+            ("team-10", OTHER_URL, SCOPE_TOKEN_A),
+            ("team-2", OTHER_URL, SCOPE_TOKEN_B),
+        ];
+        let registry = registry_with_scoped_auth(
+            &entries,
+            &[(SCOPE_TOKEN_A, "token-a"), (SCOPE_TOKEN_B, "token-b")],
+        );
+
+        assert_eq!(bearer(&registry, "@alpha/demo").unwrap(), "Bearer token-a");
+        assert_eq!(bearer(&registry, "@team-2/demo").unwrap(), "Bearer token-a");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_auth_ignores_an_entry_shadowed_by_another_spelling_of_its_scope() {
+        const SHARED_URL: &str = "https://shared.example/npm";
+        // `@team` routes the scope, so the `team` entry never routes a package
+        // and must not win the token of the URL it shares with `zeta`.
+        let entries = [
+            ("@team", "https://team.example/npm", SCOPE_TOKEN_A),
+            ("team", SHARED_URL, SCOPE_TOKEN_B),
+            ("zeta", SHARED_URL, SCOPE_TOKEN_A),
+        ];
+        let registry = registry_with_scoped_auth(
+            &entries,
+            &[(SCOPE_TOKEN_A, "token-a"), (SCOPE_TOKEN_B, "token-b")],
+        );
+
+        assert_eq!(bearer(&registry, "@zeta/demo").unwrap(), "Bearer token-a");
+        assert_eq!(bearer(&registry, "@team/demo").unwrap(), "Bearer token-a");
+    }
+
+    fn candidate<'a>(scope: &'a str, key: &str, token: &str) -> ScopedCandidate<'a> {
+        ScopedCandidate {
+            scope,
+            key: key.to_owned(),
+            token: token.to_owned(),
+            headers: bearer_headers(token).unwrap(),
+        }
+    }
+
+    #[test]
+    fn scoped_token_conflicts_name_each_losing_scope_once() {
+        // A path and a port: the conflict keeps the host and the port only.
+        const URL: &str = "https://packages.example:8443/private/npm";
+        let (winners, conflicts) = pick_scoped_tokens([
+            candidate("team-a", URL, "token-a"),
+            candidate("team-b", URL, "token-b"),
+            // Same token as the winner: not a conflict.
+            candidate("team-c", URL, "token-a"),
+            candidate("team-d", "https://packages.example/private/npm", "token-d"),
+            candidate("team-e", "https://packages.example/private/npm", "token-e"),
+            candidate("team-f", URL, "token-f"),
+        ]);
+
+        // Winners keep the order of the candidates.
+        let winning_scopes: Vec<_> = winners.iter().map(|winner| winner.scope).collect();
+        assert_eq!(winning_scopes, ["team-a", "team-d"]);
+        assert_eq!(
+            conflicts,
+            [
+                ScopedTokenConflict {
+                    winner: "team-a",
+                    loser: "team-b",
+                    host: Some("packages.example:8443".to_owned()),
+                },
+                ScopedTokenConflict {
+                    winner: "team-d",
+                    loser: "team-e",
+                    host: Some("packages.example".to_owned()),
+                },
+                ScopedTokenConflict {
+                    winner: "team-a",
+                    loser: "team-f",
+                    host: Some("packages.example:8443".to_owned()),
+                },
+            ]
+        );
     }
 
     #[tokio::test]

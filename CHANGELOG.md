@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hover details and Project Diagnostics. To show inline diagnostics, enable
   `diagnostics.inline.enabled` in Zed.
 
+- Set `inlay_hints.show_version_breakdown` to `true` to show clickable latest,
+  major, minor and patch targets for npm `package.json`. The option defaults to
+  `false`. Each click updates the selected dependency declaration.
+
 ### Changed
 
 - Version hints now request right padding to separate them from trailing punctuation.

@@ -42,6 +42,18 @@ tokio = "1.35.0"      -> 1.36.0
 
 The `-> X.Y.Z` format shows the latest version available. Click the code action to update.
 
+### npm version breakdown
+
+Set `lsp.depsy.initialization_options.inlay_hints.show_version_breakdown` to `true` in Zed to see more update options in `package.json`. This setting defaults to `false`.
+
+```text
+"example": "1.2.3"  ↑ latest 3.0.0 | ↑ major 2.8.1 | ↑ minor 1.9.0 | ↑ patch 1.2.5
+```
+
+Depsy starts from the version declared in `package.json`. For a range, it uses the version from the lockfile when that version still satisfies the current range. It offers the stable `latest` tag, then the highest eligible release in the next available major, the current major, and the current minor. It skips duplicate targets, prereleases, deprecated releases and versions above `latest`.
+
+Click a version label with an update command to apply it to the open manifest. For example, clicking `patch 1.2.5` changes `^1.2.3` to `^1.2.5`. A target that leaves the range unchanged is informational. Ranges with only an upper bound, such as `<2.0.0` or `<=2.0.0`, keep the regular hint. Catalog references and compound ranges also use the regular hint when Depsy cannot apply any target. You can undo the edit. Depsy does not run the package manager or modify the lockfile. The code action menu still targets `latest`.
+
 ### Vulnerabilities Detected
 
 ```text

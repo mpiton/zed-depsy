@@ -266,6 +266,7 @@ impl Registry for CratesIoRegistry {
             yanked_versions,
             release_dates,
             transitive_vulnerabilities: vec![],
+            deprecated_versions: Vec::new(),
         })
     }
 }

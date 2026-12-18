@@ -214,6 +214,7 @@ impl Registry for RubyGemsRegistry {
             yanked_versions: vec![], // Not applicable to RubyGems
             release_dates,
             transitive_vulnerabilities: vec![],
+            deprecated_versions: Vec::new(),
         })
     }
 }

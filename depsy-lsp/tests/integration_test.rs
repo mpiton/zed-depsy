@@ -149,6 +149,7 @@ async fn test_cache_integration() {
         yanked_versions: vec![],
         release_dates: Default::default(),
         transitive_vulnerabilities: vec![],
+        deprecated_versions: Vec::new(),
     };
 
     cache
@@ -202,7 +203,8 @@ fn test_inlay_hint_generation() {
         Some(&info_up_to_date),
         FileType::Cargo,
         DeprecatedFilter::default(),
-        true,
+        &depsy_lsp::config::InlayHintsConfig::default(),
+        None,
     )
     .unwrap();
     match hint.label {
@@ -245,7 +247,8 @@ fn test_inlay_hint_generation() {
         Some(&info_outdated),
         FileType::Cargo,
         DeprecatedFilter::default(),
-        true,
+        &depsy_lsp::config::InlayHintsConfig::default(),
+        None,
     )
     .unwrap();
     match hint.label {
@@ -262,7 +265,8 @@ fn test_inlay_hint_generation() {
         None,
         FileType::Cargo,
         DeprecatedFilter::default(),
-        true,
+        &depsy_lsp::config::InlayHintsConfig::default(),
+        None,
     )
     .unwrap();
     match hint.label {

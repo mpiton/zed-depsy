@@ -343,12 +343,20 @@ impl Registry for NpmRegistry {
             .and_then(|t| t.next.clone())
             .or_else(|| versions.iter().find(|v| is_prerelease_npm(v)).cloned());
 
-        // Check if latest version is deprecated
-        let deprecated = pkg
-            .versions
+        let deprecated_versions: Vec<_> = versions
+            .iter()
+            .filter(|version| {
+                pkg.versions
+                    .as_ref()
+                    .and_then(|metadata| metadata.get(version.as_str()))
+                    .and_then(|m| m.deprecated.as_ref())
+                    .is_some_and(DeprecatedField::is_deprecated)
+            })
+            .cloned()
+            .collect();
+        let deprecated = latest
             .as_ref()
-            .and_then(|v| latest.as_ref().and_then(|l| v.get(l)))
-            .is_some_and(|m| m.deprecated.as_ref().is_some_and(|d| d.is_deprecated()));
+            .is_some_and(|version| deprecated_versions.contains(version));
 
         // Get repository URL
         let repository = pkg.repository.as_ref().and_then(|r| r.url());
@@ -384,6 +392,7 @@ impl Registry for NpmRegistry {
             yanked_versions: vec![], // Not applicable to npm
             release_dates,
             transitive_vulnerabilities: vec![],
+            deprecated_versions,
         })
     }
 }
@@ -391,6 +400,40 @@ impl Registry for NpmRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn collects_individual_deprecated_releases_from_npm_metadata() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dist-tags": {"latest": "3.0.0"},
+                "versions": {
+                    "3.0.0": {"deprecated": false},
+                    "2.0.2": {"deprecated": "Use 3.0.0"},
+                    "2.0.1": {"deprecated": true},
+                    "2.0.0": {}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = NpmRegistry::with_client_and_config(
+            Arc::new(Client::new()),
+            &NpmRegistryConfig {
+                url: server.uri(),
+                ..Default::default()
+            },
+        );
+        let info = registry.get_version_info("pkg").await.unwrap();
+        assert_eq!(info.deprecated_versions, ["2.0.2", "2.0.1"]);
+        assert!(!info.deprecated);
+    }
 
     #[test]
     fn test_is_prerelease() {

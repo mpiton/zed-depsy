@@ -4184,14 +4184,21 @@ mod tests {
         };
         let allowed = json!({ "allow": ["example"] });
         let hints_off = json!({ "show_in_hints": false });
-        for (deprecated_config, deprecated, advisories, expected) in [
-            (allowed.clone(), true, vec![], Some(" ✓")),
-            (hints_off.clone(), true, vec![], Some(" ✓")),
-            (allowed.clone(), false, vec![unmaintained()], Some(" ✓")),
-            (hints_off, false, vec![unmaintained()], Some(" ✓")),
-            (json!({}), true, vec![], None),
-            (json!({}), false, vec![unmaintained()], None),
-            (allowed, true, vec![advisory("CVE-1")], None),
+        // `full` keeps the markers that `off` and `compact` remove.
+        for (deprecated_config, deprecated, advisories, expected, full) in [
+            (allowed.clone(), true, vec![], Some(" ✓"), " ✓"),
+            (hints_off.clone(), true, vec![], Some(" ✓"), " ✓"),
+            (
+                allowed.clone(),
+                false,
+                vec![unmaintained()],
+                Some(" ✓"),
+                " ✓",
+            ),
+            (hints_off, false, vec![unmaintained()], Some(" ✓"), " ✓"),
+            (json!({}), true, vec![], None, " ⚠ Deprecated"),
+            (json!({}), false, vec![unmaintained()], None, " ⚠ 1 vuln"),
+            (allowed, true, vec![advisory("CVE-1")], None, " ⚠ 1 vuln"),
         ] {
             cache_hint_document(
                 backend,
@@ -4205,7 +4212,11 @@ mod tests {
                 advisories.clone(),
             )
             .await;
-            for inline in ["off", "compact"] {
+            for (inline, expected) in [
+                ("off", expected),
+                ("compact", expected),
+                ("full", Some(full)),
+            ] {
                 *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
                     "diagnostics": { "inline": inline },
                     "deprecated": deprecated_config,

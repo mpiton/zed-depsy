@@ -198,14 +198,17 @@ pub(crate) fn create_hint_with_warning_mode(
         dep,
         info.as_ref(),
         file_type,
-        config.deprecated.hints(),
+        // `suppress_warning_markers` already applied the user's hint filter.
+        DeprecatedFilter::default(),
         &inlay_hints,
         document,
     )
 }
 
 // Keep warning data used by hover and diagnostics intact. This only filters
-// the owned metadata for a single hint. A filtered warning must not become ✓.
+// the owned metadata for a single hint. A warning removed by the inline mode
+// or by `security.show_in_hints` must not become ✓. A deprecation hidden by
+// the user's hint filter is dropped first and does not count.
 fn suppress_warning_markers(
     dep: &Dependency,
     info: &mut VersionInfo,
@@ -216,6 +219,13 @@ fn suppress_warning_markers(
 ) -> bool {
     let hide_inline = options.inline_mode == InlineMode::Off;
     let mut removed_warning = false;
+
+    // A deprecation the user's own filter hides was never going to show in
+    // the hint, so dropping it here does not count as a removed warning.
+    let ecosystem = file_type.to_ecosystem();
+    if config.deprecated.hints().hides_dependency(dep, ecosystem) {
+        info.hide_deprecation();
+    }
 
     if hide_inline || published == Some(DependencyWarning::Yanked) {
         removed_warning |= info.is_version_yanked(dep.effective_version());

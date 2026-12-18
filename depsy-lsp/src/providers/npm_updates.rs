@@ -249,7 +249,10 @@ mod tests {
         let Some(DocumentChanges::Edits(changes)) = edit.document_changes else {
             panic!("expected a versioned workspace edit");
         };
-        let [OneOf::Left(text_edit)] = changes[0].edits.as_slice() else {
+        let [change] = changes.as_slice() else {
+            panic!("expected exactly one document edit");
+        };
+        let [OneOf::Left(text_edit)] = change.edits.as_slice() else {
             panic!("expected exactly one text edit");
         };
         assert_eq!(text_edit.new_text, "^1.2.6");

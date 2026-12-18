@@ -220,7 +220,7 @@ pub(crate) fn build_edit(
 
 #[cfg(test)]
 mod tests {
-    use tower_lsp::lsp_types::Url;
+    use tower_lsp::lsp_types::{Range, Url};
 
     use super::*;
 
@@ -256,6 +256,11 @@ mod tests {
             panic!("expected exactly one text edit");
         };
         assert_eq!(text_edit.new_text, "^1.2.6");
+        assert_eq!(
+            text_edit.range,
+            Range::new(Position::new(2, 12), Position::new(2, 18)),
+            "the edit replaces `^1.2.3` and leaves the quotes"
+        );
     }
 
     #[test]

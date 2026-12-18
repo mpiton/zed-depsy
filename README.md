@@ -273,6 +273,7 @@ Configure Depsy in your Zed `settings.json`:
 |--------|------|---------|-------------|
 | `inlay_hints.enabled` | bool | `true` | Enable/disable inlay hints |
 | `inlay_hints.show_up_to_date` | bool | `true` | Show hints for up-to-date packages |
+| `inlay_hints.show_version_breakdown` | bool | `false` | Show distinct major, minor and patch targets alongside latest for npm |
 | `diagnostics.enabled` | bool | `true` | Enable/disable diagnostics |
 | `diagnostics.inline` | string | `"full"` | `full` keeps standard warnings, `compact` shortens inline diagnostics and omits repeated hint markers, and `off` hides inline warning text and warning markers |
 | `cache.ttl_secs` | number | `3600` | Version cache TTL in seconds (1 hour), clamped to 60–315360000 |

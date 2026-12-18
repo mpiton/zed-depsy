@@ -1,6 +1,20 @@
 use crate::file_types::FileType;
-use crate::parsers::Dependency;
 use crate::parsers::npm_lock::{npm_alias_target, npm_spec_range};
+use crate::parsers::{Dependency, Span};
+use tower_lsp::lsp_types::{Position, Range};
+
+/// Convert parser byte columns to UTF-16 columns for an LSP edit.
+pub(crate) fn utf16_range(text: &str, span: &Span) -> Option<Range> {
+    let line = text.lines().nth(span.line as usize)?;
+    let position = |byte: u32| {
+        let column = line.get(..byte as usize)?.encode_utf16().count();
+        Some(Position::new(span.line, u32::try_from(column).ok()?))
+    };
+    Some(Range::new(
+        position(span.line_start)?,
+        position(span.line_end)?,
+    ))
+}
 
 #[derive(Clone, Copy)]
 struct Operator {

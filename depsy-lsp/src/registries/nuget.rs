@@ -267,6 +267,7 @@ impl Registry for NuGetRegistry {
             yanked_versions: vec![], // Not applicable to NuGet
             release_dates,
             transitive_vulnerabilities: vec![],
+            deprecated_versions: Vec::new(),
         })
     }
 }

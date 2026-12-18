@@ -55,6 +55,8 @@ pub struct InlayHintsConfig {
     pub enabled: bool,
     /// Show hints for up-to-date packages
     pub show_up_to_date: bool,
+    /// Include distinct stable major, minor and patch targets in npm hints.
+    pub show_version_breakdown: bool,
 }
 
 impl Default for InlayHintsConfig {
@@ -62,6 +64,7 @@ impl Default for InlayHintsConfig {
         Self {
             enabled: true,
             show_up_to_date: true,
+            show_version_breakdown: false,
         }
     }
 }

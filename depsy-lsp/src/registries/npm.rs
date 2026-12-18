@@ -101,11 +101,19 @@ fn bearer_headers(token: &str) -> Option<HeaderMap> {
 
 /// Header key and bearer header of `registries.npm.auth`.
 ///
-/// Returns `None` unless the explicit default URL is HTTPS. The header is
-/// `None` when the token variable is unset: the entry still claims its URL,
-/// so no scoped token is sent there. A warning reports each of these cases.
+/// Returns `None` when the entry is absent, when its `type` is not `env` or
+/// its `variable` is empty, or when the explicit default URL is not HTTPS.
+/// The header is `None` when the token variable is unset or its value is not
+/// a valid header value: the entry still claims its URL, so no scoped token
+/// is sent there. A warning reports each case except an absent entry.
 fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>)> {
-    let auth = config.auth.as_ref().filter(|auth| auth.is_configured())?;
+    let auth = config.auth.as_ref()?;
+    if !auth.is_configured() {
+        tracing::warn!(
+            "registries.npm.auth needs type \"env\" and a non-empty variable, the entry is ignored"
+        );
+        return None;
+    }
     let Some(registry_url) = config.url.as_deref().and_then(nonblank_url) else {
         // A token without an explicit URL must not be bound to a workspace-selected host.
         tracing::warn!(
@@ -126,11 +134,15 @@ fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>
         );
         return Some((key, None));
     };
-    let headers = bearer_headers(&token);
-    if headers.is_some() {
-        tracing::info!(token = %fmt_redact_token(&token), "Configured npm authentication for the default registry");
-    }
-    Some((key, headers))
+    let Some(headers) = bearer_headers(&token) else {
+        tracing::warn!(
+            variable = auth.variable,
+            "npm default registry token is not a valid HTTP header value, no token is sent"
+        );
+        return Some((key, None));
+    };
+    tracing::info!(token = %fmt_redact_token(&token), "Configured npm authentication for the default registry");
+    Some((key, Some(headers)))
 }
 
 impl NpmRegistry {
@@ -1049,6 +1061,58 @@ mod tests {
             bearer(&registry, "@other/demo").and_then(|value| value.to_str().ok()),
             Some("Bearer scoped-token")
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_with_an_invalid_header_token_blocks_scoped_auth_for_the_same_url() {
+        const DEFAULT: &str = "DEPSY_TEST_DEFAULT_NPM_TOKEN";
+        const SCOPED: &str = "DEPSY_TEST_SCOPED_NPM_TOKEN";
+        let registry = registry_from_settings(
+            serde_json::json!({
+                "url": "https://packages.example/npm",
+                "auth": {"type": "env", "variable": DEFAULT},
+                "scoped": {
+                    "company": {
+                        "url": "https://packages.example/npm",
+                        "auth": {"type": "env", "variable": SCOPED}
+                    }
+                }
+            }),
+            &[(DEFAULT, "bad\ntoken"), (SCOPED, "scoped-token")],
+        );
+
+        assert_eq!(bearer(&registry, "demo"), None);
+        assert_eq!(bearer(&registry, "@company/demo"), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unusable_default_registry_auth_leaves_scoped_auth_for_the_same_url() {
+        const SCOPED: &str = "DEPSY_TEST_SCOPED_NPM_TOKEN";
+        for auth in [
+            serde_json::json!({"type": "token", "variable": "DEPSY_TEST_DEFAULT_NPM_TOKEN"}),
+            serde_json::json!({"type": "env", "variable": ""}),
+        ] {
+            let registry = registry_from_settings(
+                serde_json::json!({
+                    "url": "https://packages.example/npm",
+                    "auth": auth,
+                    "scoped": {
+                        "company": {
+                            "url": "https://packages.example/npm",
+                            "auth": {"type": "env", "variable": SCOPED}
+                        }
+                    }
+                }),
+                &[(SCOPED, "scoped-token")],
+            );
+
+            assert_eq!(
+                bearer(&registry, "demo").and_then(|value| value.to_str().ok()),
+                Some("Bearer scoped-token")
+            );
+        }
     }
 
     #[test]

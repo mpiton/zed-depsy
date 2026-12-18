@@ -509,11 +509,11 @@ This section captures non-obvious choices and their rationale. Each subsection a
 
 **Why not `current_thread`?** Registry fan-out, vulnerability fetches and SQLite blocking calls all benefit from a thread pool. The LSP itself is mostly I/O-bound, but the work it dispatches is CPU-bound enough (parsers, JSON deserialisation) that a single-threaded runtime would serialise it and create head-of-line blocking on hint publishing.
 
-### Debounce via `JoinHandle::abort` + content equality check
+### Debounce via `JoinHandle::abort` + version and snapshot identity check
 
 **Choice:** one `open_buffers` entry holds the document version and shared text. On `didChange`, the backend replaces the snapshot, cancels the previous debounce task and schedules a pass. The task compares both the version and the snapshot identity before running. Snapshot identity distinguishes changes even when reopening a document resets its version. The task releases its own snapshot after processing unless the npm hint command needs it. `didClose` always releases the snapshot. The generation counter guards cleanup of the task handle.
 
-**Why not `tokio_util::sync::CancellationToken`?** Adding the dependency for one call site felt heavy. Abort + content equality is a handful of lines and uses only `tokio` core. Cancellation tokens shine when a long-lived task wants to be cooperatively interrupted; debounce is closer to "discard work in flight" — abort fits.
+**Why not `tokio_util::sync::CancellationToken`?** Adding the dependency for one call site felt heavy. Abort + the version and snapshot identity check is a handful of lines and uses only `tokio` core. Cancellation tokens shine when a long-lived task wants to be cooperatively interrupted; debounce is closer to "discard work in flight" — abort fits.
 
 ### Plain provider functions instead of a trait
 

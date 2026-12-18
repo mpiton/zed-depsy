@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are corrected. This prevents a discarded private registry setting from
   sending package names to npmjs.org.
 
+### Documentation
+
+- The debounce section of `docs/architecture.md` no longer mentions a content
+  equality check. Tests now cover two checks of the clickable npm update: the
+  document version and the dependency line
+  ([#460](https://github.com/mpiton/zed-depsy/issues/460)).
+
 ### Fixed
 
 - With `diagnostics.inline` set to `off` or `compact`, a package on its latest

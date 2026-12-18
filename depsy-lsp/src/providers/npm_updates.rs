@@ -217,3 +217,81 @@ pub(crate) fn build_edit(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use tower_lsp::lsp_types::{Range, Url};
+
+    use super::*;
+
+    const MANIFEST: &str = "{\n  \"dependencies\": {\n    \"pkg\": \"^1.2.3\"\n  }\n}";
+    const DOCUMENT_VERSION: i32 = 7;
+
+    /// The update a hint drawn on `MANIFEST` at `DOCUMENT_VERSION` carries.
+    fn update_from_hint() -> NpmUpdate {
+        let dep = NpmParser::new().parse(MANIFEST).remove(0);
+        let document = VersionedTextDocumentIdentifier::new(
+            Url::parse("file:///example/package.json").unwrap(),
+            DOCUMENT_VERSION,
+        );
+        let Some(InlayHintLabel::LabelParts(parts)) =
+            breakdown_label("", vec![("patch", Version::new(1, 2, 6))], &dep, &document)
+        else {
+            panic!("expected a clickable label");
+        };
+        let command = parts.into_iter().find_map(|part| part.command).unwrap();
+        serde_json::from_value(command.arguments.unwrap().remove(0)).unwrap()
+    }
+
+    #[test]
+    fn build_edit_accepts_the_snapshot_the_hint_was_drawn_on() {
+        let edit = build_edit(MANIFEST, DOCUMENT_VERSION, update_from_hint()).unwrap();
+
+        let Some(DocumentChanges::Edits(changes)) = edit.document_changes else {
+            panic!("expected a versioned workspace edit");
+        };
+        let [change] = changes.as_slice() else {
+            panic!("expected exactly one document edit");
+        };
+        let [OneOf::Left(text_edit)] = change.edits.as_slice() else {
+            panic!("expected exactly one text edit");
+        };
+        assert_eq!(text_edit.new_text, "^1.2.6");
+        assert_eq!(
+            text_edit.range,
+            Range::new(Position::new(2, 12), Position::new(2, 18)),
+            "the edit replaces `^1.2.3` and leaves the quotes"
+        );
+    }
+
+    #[test]
+    fn build_edit_rejects_a_different_document_version() {
+        // Reopening a document resets its version, so it can also go down.
+        for version in [DOCUMENT_VERSION + 1, DOCUMENT_VERSION - 1] {
+            let result = build_edit(MANIFEST, version, update_from_hint());
+
+            assert_eq!(
+                result.err(),
+                Some("the document version changed"),
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_edit_rejects_a_dependency_moved_to_another_line() {
+        // Same name, spec and column: only the line differs from the hint.
+        let moved = MANIFEST.replacen("{\n", "{\n  \"name\": \"app\",\n", 1);
+        let update = update_from_hint();
+        let dep = NpmParser::new().parse(&moved).remove(0);
+        assert_eq!(dep.version_span.line, update.start.line + 1);
+        assert_eq!(dep.version_span.line_start, update.start.character);
+
+        let result = build_edit(&moved, DOCUMENT_VERSION, update);
+
+        assert_eq!(
+            result.err(),
+            Some("the dependency no longer matches the hint")
+        );
+    }
+}

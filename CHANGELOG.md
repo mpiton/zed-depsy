@@ -82,9 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two npm scoped registries that share a URL and configure different tokens
   no longer send a token that changes from one server start to the next
   ([#463](https://github.com/mpiton/zed-depsy/issues/463)). The token of the
-  first scope in ascending order of the scope name as written in the settings
-  is sent, among the entries with a usable token, and a warning names the
-  overridden scope.
+  first scope in ascending byte-wise order of the scope name as written in the
+  settings is sent, among the entries with a usable token, and a warning names
+  the overridden scope. A scoped entry shadowed by another spelling of the same
+  scope (`team` next to `@team`) with a different URL no longer provides a
+  token.
 
 - npm packages no longer show `? Unknown` when the registry returns a value
   that is not a string in the package `time` metadata, such as

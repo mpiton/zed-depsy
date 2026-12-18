@@ -250,7 +250,7 @@ export GITHUB_TOKEN="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 }
 ```
 
-One token applies per registry URL; a trailing slash does not make a different URL. If several scoped entries use the same URL with different tokens, Depsy sends the token of the first scope in ascending order of the scope name as written in the settings, among the entries whose token variable holds a usable value. It logs a warning that names the winning scope, each overridden scope and the registry host, never the URL path. Entries that resolve to the same token do not produce a warning.
+One token applies per registry URL; a trailing slash does not make a different URL. If several scoped entries use the same URL with different tokens, Depsy sends the token of the first scope in ascending order of the scope name as written in the settings, among the entries whose token variable holds a usable value. The order is byte-wise: a name starting with `@` sorts before a name without it, and uppercase sorts before lowercase. It logs a warning that names the winning scope, each overridden scope and the registry host, never the URL path. Entries that resolve to the same token do not produce a warning.
 
 ### Default npm Registry
 
@@ -279,7 +279,7 @@ To authenticate the default npm registry, add `auth` next to `registries.npm.url
 The token is sent with every request to that registry URL, for unscoped packages and for scoped packages that resolve to the same URL.
 
 - `registries.npm.auth` requires a non-blank HTTPS `registries.npm.url`. Without it, Depsy logs a warning and sends no token, even when the project `.npmrc` sets a default registry. A cloned repository cannot choose the host that receives the token.
-- If the token variable is unset or blank, or its value is not a valid HTTP header value, Depsy logs a warning and sends no token.
+- If the token variable is unset or blank, or its value is not a valid HTTP header value, Depsy logs a warning and does not send the token of that entry. Requests to a scoped registry URL can still carry the token of another scoped entry that shares the URL.
 - If a scoped entry configures `auth` for the same registry URL, the token of `registries.npm.auth` is sent and a warning names the overridden scope. This also holds when the `registries.npm.auth` token is unset or invalid: the scoped token is not used as a fallback for that URL.
 - A `registries.npm.auth` entry whose `type` is not `env`, or whose `variable` is empty, is ignored with a warning. It does not take precedence: a scoped token configured for the same registry URL is still sent.
 

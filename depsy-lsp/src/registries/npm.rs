@@ -73,7 +73,7 @@ use super::http_client::{create_project_npm_client, create_shared_client};
 use super::version_utils::is_prerelease_npm;
 use super::{Registry, VersionInfo};
 use crate::auth::fmt_redact_token;
-use crate::config::{NpmRegistryConfig, NpmRoute, nonblank_url};
+use crate::config::{AuthConfig, NpmRegistryConfig, NpmRoute, nonblank_url};
 use crate::registries::url_sanitizer::{sanitize_external_url, sanitize_repo_url};
 
 /// Maximum packument body from a registry chosen by project configuration.
@@ -97,6 +97,11 @@ fn auth_key(registry_url: &str) -> Option<String> {
 fn bearer_headers(token: &str) -> Option<HeaderMap> {
     let value = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
     Some(HeaderMap::from_iter([(AUTHORIZATION, value)]))
+}
+
+/// Token of `auth`, or `None` when its variable is unset or blank.
+fn nonblank_token(auth: &AuthConfig) -> Option<String> {
+    auth.get_token().filter(|token| !token.trim().is_empty())
 }
 
 /// Header key and bearer header of `registries.npm.auth`.
@@ -127,8 +132,7 @@ fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>
         );
         return None;
     };
-    let token = auth.get_token().filter(|token| !token.trim().is_empty());
-    let Some(token) = token else {
+    let Some(token) = nonblank_token(auth) else {
         tracing::warn!(
             variable = auth.variable,
             "npm default registry token variable is unset or blank, no token is sent"
@@ -204,7 +208,7 @@ impl NpmRegistry {
                 );
                 continue;
             }
-            if let Some(token) = auth.get_token() {
+            if let Some(token) = nonblank_token(auth) {
                 if let Some(headers) = bearer_headers(&token) {
                     auth_headers.insert(key, headers);
                     tracing::info!(scope, token = %fmt_redact_token(&token), "Configured npm authentication");
@@ -213,7 +217,7 @@ impl NpmRegistry {
                 tracing::warn!(
                     scope,
                     variable = auth.variable,
-                    "npm registry token variable is unset"
+                    "npm registry token variable is unset or blank, no token is sent"
                 );
             }
         }
@@ -1108,6 +1112,27 @@ mod tests {
             );
 
             assert_eq!(bearer(&registry, "demo"), None);
+            assert_eq!(bearer(&registry, "@company/demo"), None);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_registry_auth_with_a_blank_token_sends_no_token() {
+        const SCOPED: &str = "DEPSY_TEST_SCOPED_NPM_TOKEN";
+        for blank in ["", "  "] {
+            let registry = registry_from_settings(
+                serde_json::json!({
+                    "scoped": {
+                        "company": {
+                            "url": "https://packages.example/npm",
+                            "auth": {"type": "env", "variable": SCOPED}
+                        }
+                    }
+                }),
+                &[(SCOPED, blank)],
+            );
+
             assert_eq!(bearer(&registry, "@company/demo"), None);
         }
     }

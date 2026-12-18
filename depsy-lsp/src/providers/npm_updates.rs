@@ -217,3 +217,65 @@ pub(crate) fn build_edit(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use tower_lsp::lsp_types::Url;
+
+    use super::*;
+
+    const MANIFEST: &str = "{\n  \"dependencies\": {\n    \"pkg\": \"^1.2.3\"\n  }\n}";
+    const DOCUMENT_VERSION: i32 = 7;
+
+    /// The update a hint drawn on `MANIFEST` at `DOCUMENT_VERSION` carries.
+    fn update_from_hint() -> NpmUpdate {
+        let dep = NpmParser::new().parse(MANIFEST).remove(0);
+        NpmUpdate {
+            document: VersionedTextDocumentIdentifier::new(
+                Url::parse("file:///example/package.json").unwrap(),
+                DOCUMENT_VERSION,
+            ),
+            start: Position::new(dep.version_span.line, dep.version_span.line_start),
+            name: dep.name,
+            original: dep.version,
+            target: "1.2.6".into(),
+        }
+    }
+
+    #[test]
+    fn build_edit_accepts_the_snapshot_the_hint_was_drawn_on() {
+        let edit = build_edit(MANIFEST, DOCUMENT_VERSION, update_from_hint()).unwrap();
+
+        let Some(DocumentChanges::Edits(changes)) = edit.document_changes else {
+            panic!("expected a versioned workspace edit");
+        };
+        let [OneOf::Left(text_edit)] = changes[0].edits.as_slice() else {
+            panic!("expected exactly one text edit");
+        };
+        assert_eq!(text_edit.new_text, "^1.2.6");
+    }
+
+    #[test]
+    fn build_edit_rejects_a_newer_document_version() {
+        let result = build_edit(MANIFEST, DOCUMENT_VERSION + 1, update_from_hint());
+
+        assert_eq!(result.err(), Some("the document version changed"));
+    }
+
+    #[test]
+    fn build_edit_rejects_a_dependency_moved_to_another_line() {
+        // Same name, spec and column: only the line differs from the hint.
+        let moved = MANIFEST.replacen("{\n", "{\n  \"name\": \"app\",\n", 1);
+        let update = update_from_hint();
+        let dep = NpmParser::new().parse(&moved).remove(0);
+        assert_eq!(dep.version_span.line, update.start.line + 1);
+        assert_eq!(dep.version_span.line_start, update.start.character);
+
+        let result = build_edit(&moved, DOCUMENT_VERSION, update);
+
+        assert_eq!(
+            result.err(),
+            Some("the dependency no longer matches the hint")
+        );
+    }
+}

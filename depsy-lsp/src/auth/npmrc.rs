@@ -175,13 +175,70 @@ pub(crate) fn log_default_route(config: &NpmRegistryConfig) {
         NpmRoute::BuiltIn => tracing::info!("Using the built-in default npm registry"),
         NpmRoute::Explicit(_) => tracing::info!("Using the default npm registry from LSP settings"),
         NpmRoute::Project(url) => {
-            let url = Url::parse(url).ok();
             tracing::info!(
-                host = url.as_ref().and_then(Url::host_str),
+                host = registry_host(url),
                 "Using the default npm registry from project .npmrc"
             );
         }
         NpmRoute::Blocked => tracing::warn!("Default npm registry lookups are blocked"),
+    }
+}
+
+/// Loggable route of one scope named in the project .npmrc.
+///
+/// Carries the registry host only. The URL path can identify a private repository.
+#[derive(Debug, PartialEq, Eq)]
+enum ScopedRouteLog {
+    /// An explicit LSP setting overrides the project route.
+    Settings(Option<String>),
+    Project(Option<String>),
+    Blocked,
+}
+
+fn registry_host(url: &str) -> Option<String> {
+    Url::parse(url).ok()?.host_str().map(str::to_owned)
+}
+
+fn scoped_route_logs(config: &NpmRegistryConfig) -> Vec<(&str, ScopedRouteLog)> {
+    let mut logs: Vec<_> = config
+        .project
+        .scoped
+        .iter()
+        .map(|(scope, route)| {
+            let log = match (config.scoped_url(scope), route) {
+                (Some(url), _) => ScopedRouteLog::Settings(registry_host(url)),
+                (None, ProjectNpmRoute::Url(url)) => ScopedRouteLog::Project(registry_host(url)),
+                (None, ProjectNpmRoute::Blocked) => ScopedRouteLog::Blocked,
+            };
+            (scope.as_str(), log)
+        })
+        .collect();
+    logs.sort_unstable_by_key(|(scope, _)| *scope);
+    logs
+}
+
+/// Log the route of each scope from the project .npmrc, so that a missing
+/// version of a scoped package can be traced to its registry.
+pub(crate) fn log_scoped_routes(config: &NpmRegistryConfig) {
+    for (scope, log) in scoped_route_logs(config) {
+        match log {
+            ScopedRouteLog::Settings(host) => {
+                tracing::info!(scope, host, "Using a scoped npm registry from LSP settings");
+            }
+            ScopedRouteLog::Project(host) => {
+                tracing::info!(
+                    scope,
+                    host,
+                    "Using a scoped npm registry from project .npmrc"
+                );
+            }
+            ScopedRouteLog::Blocked => {
+                tracing::warn!(scope, "npm registry lookups are blocked for the scope");
+            }
+        }
+    }
+    if config.project.block_unmapped_scopes {
+        tracing::warn!("npm registry lookups are blocked for scopes without a registry mapping");
     }
 }
 
@@ -490,6 +547,37 @@ _authToken=ignored
             assert_eq!(npm.url_for("@private/pkg"), NpmRoute::Blocked, "{value}");
         }
         assert_eq!(npmrc("registry").url_for("react"), NpmRoute::Blocked);
+    }
+
+    #[test]
+    fn scoped_route_logs_name_scope_kind_and_host_only() {
+        let mut npm = npmrc(concat!(
+            "@tools:registry=https://tools.example/api/npm/private/\n",
+            "@broken:registry=http://insecure.example/\n",
+            "@manual:registry=https://project.example/\n",
+        ));
+        npm.scoped.insert(
+            "@manual".into(),
+            NpmScopedConfig {
+                url: "https://manual.example/secret-path".into(),
+                auth: None,
+            },
+        );
+        assert_eq!(
+            scoped_route_logs(&npm),
+            [
+                ("broken", ScopedRouteLog::Blocked),
+                (
+                    "manual",
+                    ScopedRouteLog::Settings(Some("manual.example".into()))
+                ),
+                (
+                    "tools",
+                    ScopedRouteLog::Project(Some("tools.example".into()))
+                ),
+            ]
+        );
+        assert!(scoped_route_logs(&NpmRegistryConfig::default()).is_empty());
     }
 
     #[tokio::test]

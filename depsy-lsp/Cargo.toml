@@ -40,6 +40,8 @@ quick-xml = "0.42.0"
 url = "2.5"
 async-trait = "0.1"
 json-spanned-value = "0.2.2"
+serde_path_to_error = "0.1.20"
+thiserror = "2.0.21"
 
 [dev-dependencies]
 serial_test = "4"

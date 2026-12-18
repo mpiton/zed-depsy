@@ -1619,16 +1619,9 @@ impl LanguageServer for DepsyBackend {
             match Config::from_init_options(params.initialization_options) {
                 Ok(config) => (config, true),
                 Err(error) => {
-                    let message = error.to_string();
-                    let reason = if message.starts_with("invalid type") {
-                        "unexpected option type"
-                    } else if message.starts_with("missing field") {
-                        "missing required option"
-                    } else {
-                        "invalid option value"
-                    };
                     tracing::warn!(
-                        reason,
+                        reason = error.reason,
+                        option = error.option,
                         "Invalid LSP initialization options. Skipping npm registry lookups"
                     );
                     // A reset may drop explicitly configured private registry routes.
@@ -1650,6 +1643,7 @@ impl LanguageServer for DepsyBackend {
             crate::auth::npmrc::apply_project(&root, &mut config.registries.npm).await;
         }
         crate::auth::npmrc::log_default_route(&config.registries.npm);
+        crate::auth::npmrc::log_scoped_routes(&config.registries.npm);
 
         // Register token providers from npm scoped registry config
         for (scope, scoped_config) in &config.registries.npm.scoped {

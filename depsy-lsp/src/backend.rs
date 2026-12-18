@@ -4195,10 +4195,22 @@ mod tests {
                 Some(" ✓"),
                 " ✓",
             ),
-            (hints_off, false, vec![unmaintained()], Some(" ✓"), " ✓"),
+            (
+                hints_off.clone(),
+                false,
+                vec![unmaintained()],
+                Some(" ✓"),
+                " ✓",
+            ),
             (json!({}), true, vec![], None, " ⚠ Deprecated"),
             (json!({}), false, vec![unmaintained()], None, " ⚠ 1 vuln"),
-            (allowed, true, vec![advisory("CVE-1")], None, " ⚠ 1 vuln"),
+            (
+                allowed.clone(),
+                true,
+                vec![advisory("CVE-1")],
+                None,
+                " ⚠ 1 vuln",
+            ),
         ] {
             cache_hint_document(
                 backend,
@@ -4228,6 +4240,38 @@ mod tests {
                     "{inline} {deprecated_config} deprecated={deprecated} {advisories:?}"
                 );
             }
+        }
+
+        // `security.show_in_hints: false` removes the vulnerability marker in
+        // `full` too. A hidden unmaintained advisory is not such a marker.
+        for (deprecated_config, deprecated, advisories, expected) in [
+            (allowed.clone(), false, vec![unmaintained()], Some(" ✓")),
+            (hints_off, false, vec![unmaintained()], Some(" ✓")),
+            (allowed, true, vec![advisory("CVE-1")], None),
+        ] {
+            cache_hint_document(
+                backend,
+                &uri,
+                &dep,
+                VersionInfo {
+                    latest: Some(dep.version.clone()),
+                    deprecated,
+                    ..Default::default()
+                },
+                advisories.clone(),
+            )
+            .await;
+            *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
+                "diagnostics": { "inline": "full" },
+                "security": { "show_in_hints": false },
+                "deprecated": deprecated_config,
+            })))
+            .unwrap();
+            assert_eq!(
+                single_hint_label(backend, &uri).await.as_deref(),
+                expected,
+                "{deprecated_config} deprecated={deprecated} {advisories:?}"
+            );
         }
     }
 

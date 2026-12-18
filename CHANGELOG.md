@@ -40,8 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With `diagnostics.inline` set to `off` or `compact`, a package on its latest
   version keeps its ` ✓` hint when its deprecation is hidden by
-  `deprecated.allow` or `deprecated.show_in_hints: false`. The hint was
-  missing before ([#459](https://github.com/mpiton/zed-depsy/issues/459)).
+  `deprecated.allow` or `deprecated.show_in_hints: false`. The same applies
+  in `full` with `security.show_in_hints: false` when the hidden deprecation
+  is an unmaintained advisory. The hint was missing before
+  ([#459](https://github.com/mpiton/zed-depsy/issues/459)).
 
 - Setting `security.show_in_hints` to `false` hides vulnerability counts in
   version hints. Setting `security.show_diagnostics` to `false` suppresses

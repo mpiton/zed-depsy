@@ -250,7 +250,7 @@ export GITHUB_TOKEN="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 }
 ```
 
-One token applies per registry URL; a trailing slash does not make a different URL. If several scoped entries use the same URL with different tokens, Depsy sends the token of the first scope in ascending order of the scope name as written in the settings, among the entries whose token variable holds a usable value. It logs a warning that names the winning scope, each overridden scope and the registry URL. Entries that resolve to the same token log nothing.
+One token applies per registry URL; a trailing slash does not make a different URL. If several scoped entries use the same URL with different tokens, Depsy sends the token of the first scope in ascending order of the scope name as written in the settings, among the entries whose token variable holds a usable value. It logs a warning that names the winning scope, each overridden scope and the registry host, never the URL path. Entries that resolve to the same token do not produce a warning.
 
 ### Default npm Registry
 

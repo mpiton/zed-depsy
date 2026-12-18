@@ -73,6 +73,7 @@ use super::http_client::{create_project_npm_client, create_shared_client};
 use super::version_utils::is_prerelease_npm;
 use super::{Registry, VersionInfo};
 use crate::auth::fmt_redact_token;
+use crate::auth::npmrc::registry_host;
 use crate::config::{AuthConfig, NpmRegistryConfig, NpmRoute, nonblank_url};
 use crate::registries::url_sanitizer::{sanitize_external_url, sanitize_repo_url};
 
@@ -148,19 +149,6 @@ fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>
     };
     tracing::info!(token = %fmt_redact_token(&token), "Configured npm authentication for the default registry");
     Some((key, Some(headers)))
-}
-
-/// `registry_url` without its user name, password and query, for log lines.
-fn without_userinfo(registry_url: &str) -> String {
-    let Ok(mut url) = url::Url::parse(registry_url) else {
-        return "<invalid URL>".to_owned();
-    };
-    // Both setters fail only for URLs that cannot carry credentials.
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.into()
 }
 
 /// Scoped entry whose token is not sent, because an earlier scope claims the URL.
@@ -290,7 +278,8 @@ impl NpmRegistry {
             tracing::warn!(
                 winner = conflict.winner,
                 loser = conflict.loser,
-                registry_url = without_userinfo(&conflict.registry_url),
+                // Host only: the URL path can identify a private repository.
+                host = registry_host(&conflict.registry_url),
                 "npm scopes configure different tokens for the same registry URL, the token of the first scope in sort order is sent"
             );
         }
@@ -1384,18 +1373,6 @@ mod tests {
             assert_eq!(bearer(&registry, "@team-a/demo").unwrap(), "Bearer token-b");
             assert_eq!(bearer(&registry, "@team-c/demo").unwrap(), "Bearer token-b");
         }
-    }
-
-    #[test]
-    fn logged_registry_url_has_no_credentials() {
-        assert_eq!(
-            without_userinfo("https://user:secret@packages.example/npm?key=secret#part"),
-            "https://packages.example/npm"
-        );
-        assert_eq!(
-            without_userinfo("https://packages.example/npm"),
-            "https://packages.example/npm"
-        );
     }
 
     #[test]

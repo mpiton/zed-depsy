@@ -206,7 +206,7 @@ enum ScopedRouteLog<'a> {
 }
 
 /// Host of a registry URL, with its port when the URL sets a non-default one.
-fn registry_host(url: &str) -> Option<String> {
+pub(crate) fn registry_host(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     let host = url.host_str()?;
     Some(match url.port() {

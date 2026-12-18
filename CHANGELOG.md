@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.npmrc` authentication entries and environment substitutions. Restart the
   language server after editing the file.
 
+- Set `registries.npm.auth` to authenticate the default npm registry with a
+  token read from an environment variable. It requires a non-blank HTTPS
+  `registries.npm.url`: Depsy sends no token to a default registry chosen only
+  by the project `.npmrc`. When a scoped entry configures a token for the same
+  registry URL, the token of `registries.npm.auth` is sent and a warning names
+  the overridden scope.
+
 - Set `inlay_hints.show_version_breakdown` to `true` to show clickable latest,
   major, minor and patch targets for npm `package.json`. The option defaults to
   `false`. Each click updates the selected dependency declaration.

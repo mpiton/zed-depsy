@@ -250,6 +250,36 @@ export GITHUB_TOKEN="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 }
 ```
 
+### Default npm Registry
+
+To authenticate the default npm registry, add `auth` next to `registries.npm.url`:
+
+```json
+{
+  "lsp": {
+    "depsy": {
+      "initialization_options": {
+        "registries": {
+          "npm": {
+            "url": "https://npm.company.com",
+            "auth": {
+              "type": "env",
+              "variable": "COMPANY_NPM_TOKEN"
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The token is sent with every request to that registry URL, for unscoped packages and for scoped packages that resolve to the same URL.
+
+- `registries.npm.auth` requires a non-blank HTTPS `registries.npm.url`. Without it, Depsy logs a warning and sends no token, even when the project `.npmrc` sets a default registry. A cloned repository cannot choose the host that receives the token.
+- If the token variable is unset, Depsy logs a warning and sends no token.
+- If a scoped entry configures `auth` for the same registry URL, the token of `registries.npm.auth` is sent and a warning names the overridden scope. This also holds when the `registries.npm.auth` variable is unset: the scoped token is not used as a fallback for that URL.
+
 ### Authentication Type
 
 Currently, only the `env` authentication type is supported:

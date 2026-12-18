@@ -94,6 +94,45 @@ fn auth_key(registry_url: &str) -> Option<String> {
     (url.scheme() == "https").then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
+fn bearer_headers(token: &str) -> Option<HeaderMap> {
+    let value = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+    Some(HeaderMap::from_iter([(AUTHORIZATION, value)]))
+}
+
+/// Header key and bearer header of `registries.npm.auth`.
+///
+/// Returns `None` unless the explicit default URL is HTTPS. The header is
+/// `None` when the token variable is unset: the entry still claims its URL,
+/// so no scoped token is sent there. A warning reports each of these cases.
+fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>)> {
+    let auth = config.auth.as_ref().filter(|auth| auth.is_configured())?;
+    let Some(registry_url) = config.url.as_deref().and_then(nonblank_url) else {
+        // A token without an explicit URL must not be bound to a workspace-selected host.
+        tracing::warn!(
+            "registries.npm.auth requires an explicit registries.npm.url, no token is sent"
+        );
+        return None;
+    };
+    let Some(key) = auth_key(registry_url) else {
+        tracing::warn!(
+            "registries.npm.auth requires an HTTPS registries.npm.url, no token is sent"
+        );
+        return None;
+    };
+    let Some(token) = auth.get_token() else {
+        tracing::warn!(
+            variable = auth.variable,
+            "npm default registry token variable is unset"
+        );
+        return Some((key, None));
+    };
+    let headers = bearer_headers(&token);
+    if headers.is_some() {
+        tracing::info!(token = %fmt_redact_token(&token), "Configured npm authentication for the default registry");
+    }
+    Some((key, headers))
+}
+
 impl NpmRegistry {
     /// Constructs an NpmRegistry with custom configuration for registry URL and scoped packages.
     ///
@@ -121,6 +160,13 @@ impl NpmRegistry {
             None
         };
         let mut auth_headers: HashMap<String, HeaderMap> = HashMap::new();
+        let mut default_key = None;
+        if let Some((key, headers)) = default_auth(config) {
+            if let Some(headers) = headers {
+                auth_headers.insert(key.clone(), headers);
+            }
+            default_key = Some(key);
+        }
 
         for (scope, cfg) in &config.scoped {
             let Some(registry_url) = nonblank_url(&cfg.url) else {
@@ -137,10 +183,16 @@ impl NpmRegistry {
                 );
                 continue;
             };
+            if default_key.as_ref() == Some(&key) {
+                // Checked before the insert, so the result ignores the map iteration order.
+                tracing::warn!(
+                    scope,
+                    "npm scope authentication is overridden by registries.npm.auth for the same registry URL"
+                );
+                continue;
+            }
             if let Some(token) = auth.get_token() {
-                let mut headers = HeaderMap::new();
-                if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                    headers.insert(AUTHORIZATION, value);
+                if let Some(headers) = bearer_headers(&token) {
                     auth_headers.insert(key, headers);
                     tracing::info!(scope, token = %fmt_redact_token(&token), "Configured npm authentication");
                 }
@@ -839,6 +891,197 @@ mod tests {
         );
         let other = registry.get_registry_url("@other/demo").url().unwrap();
         assert!(registry.get_auth_headers(other).is_none());
+    }
+
+    /// Builds the registry from JSON settings while `variables` are set.
+    ///
+    /// Callers must be `#[serial]` and use variable names no other test uses.
+    fn registry_from_settings(
+        settings: serde_json::Value,
+        variables: &[(&str, &str)],
+    ) -> NpmRegistry {
+        let config: NpmRegistryConfig = serde_json::from_value(settings).unwrap();
+        registry_with_env(&config, variables)
+    }
+
+    fn registry_with_env(config: &NpmRegistryConfig, variables: &[(&str, &str)]) -> NpmRegistry {
+        let previous: Vec<_> = variables
+            .iter()
+            .map(|(name, _)| std::env::var_os(name))
+            .collect();
+        for (name, value) in variables {
+            // SAFETY: `#[serial]` excludes the other tests that change the environment, and
+            // no other test uses these variables. Tests without `#[serial]` can still read
+            // the environment from other threads. That residual race is accepted here, as
+            // in the `auth/npmrc.rs` tests.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let registry = NpmRegistry::with_client_and_config(create_shared_client().unwrap(), config);
+        for ((name, _), value) in variables.iter().zip(previous) {
+            // SAFETY: same as the `set_var` call above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        registry
+    }
+
+    fn bearer<'a>(registry: &'a NpmRegistry, package: &str) -> Option<&'a HeaderValue> {
+        let url = registry.get_registry_url(package).url()?;
+        registry.get_auth_headers(url)?.get(AUTHORIZATION)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_applies_to_its_explicit_https_url() {
+        const VARIABLE: &str = "DEPSY_TEST_DEFAULT_NPM_TOKEN";
+        let registry = registry_from_settings(
+            serde_json::json!({
+                "url": "https://packages.example/npm",
+                "auth": {"type": "env", "variable": VARIABLE},
+                "scoped": {"other": {"url": "https://other.example/npm"}}
+            }),
+            &[(VARIABLE, "default-token")],
+        );
+
+        assert_eq!(bearer(&registry, "demo").unwrap(), "Bearer default-token");
+        // A scope with no mapping of its own resolves to the default registry.
+        assert_eq!(
+            bearer(&registry, "@unmapped/demo").unwrap(),
+            "Bearer default-token"
+        );
+        assert!(bearer(&registry, "@other/demo").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_is_not_bound_to_a_project_selected_url() {
+        use crate::config::{AuthConfig, ProjectNpmRegistries, ProjectNpmRoute};
+
+        const VARIABLE: &str = "DEPSY_TEST_DEFAULT_NPM_TOKEN";
+        let url = "https://packages.example/npm";
+        let auth = Some(AuthConfig {
+            auth_type: "env".to_owned(),
+            variable: VARIABLE.to_owned(),
+        });
+        for explicit_url in [None, Some("  ".to_owned())] {
+            let config = NpmRegistryConfig {
+                url: explicit_url,
+                auth: auth.clone(),
+                project: ProjectNpmRegistries {
+                    default: Some(ProjectNpmRoute::Url(url.to_owned())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let registry = registry_with_env(&config, &[(VARIABLE, "default-token")]);
+
+            assert_eq!(registry.get_registry_url("demo"), NpmRoute::Project(url));
+            assert!(bearer(&registry, "demo").is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_is_not_sent_over_http() {
+        const VARIABLE: &str = "DEPSY_TEST_DEFAULT_NPM_TOKEN";
+        let registry = registry_from_settings(
+            serde_json::json!({
+                "url": "http://packages.example/npm",
+                "auth": {"type": "env", "variable": VARIABLE}
+            }),
+            &[(VARIABLE, "default-token")],
+        );
+
+        assert_eq!(
+            registry.get_registry_url("demo"),
+            NpmRoute::Explicit("http://packages.example/npm")
+        );
+        assert!(registry.auth_headers.is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_without_its_variable_sends_no_token() {
+        const VARIABLE: &str = "DEPSY_TEST_UNSET_NPM_TOKEN";
+        assert!(std::env::var_os(VARIABLE).is_none());
+        let registry = registry_from_settings(
+            serde_json::json!({
+                "url": "https://packages.example/npm",
+                "auth": {"type": "env", "variable": VARIABLE}
+            }),
+            &[],
+        );
+
+        assert!(registry.auth_headers.is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_without_its_variable_blocks_scoped_auth_for_the_same_url() {
+        const DEFAULT: &str = "DEPSY_TEST_UNSET_NPM_TOKEN";
+        const SCOPED: &str = "DEPSY_TEST_SCOPED_NPM_TOKEN";
+        assert!(std::env::var_os(DEFAULT).is_none());
+        let registry = registry_from_settings(
+            serde_json::json!({
+                "url": "https://packages.example/npm",
+                "auth": {"type": "env", "variable": DEFAULT},
+                "scoped": {
+                    "company": {
+                        "url": "https://packages.example/npm/",
+                        "auth": {"type": "env", "variable": SCOPED}
+                    },
+                    "other": {
+                        "url": "https://other.example/npm",
+                        "auth": {"type": "env", "variable": SCOPED}
+                    }
+                }
+            }),
+            &[(SCOPED, "scoped-token")],
+        );
+
+        assert_eq!(bearer(&registry, "@company/demo"), None);
+        assert_eq!(bearer(&registry, "demo"), None);
+        assert_eq!(
+            bearer(&registry, "@other/demo").and_then(|value| value.to_str().ok()),
+            Some("Bearer scoped-token")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_registry_auth_wins_over_scoped_auth_for_the_same_url() {
+        const DEFAULT: &str = "DEPSY_TEST_DEFAULT_NPM_TOKEN";
+        const SCOPED: &str = "DEPSY_TEST_SCOPED_NPM_TOKEN";
+        // Several scopes share the URL so that any map iteration order is covered.
+        let scoped: serde_json::Map<String, serde_json::Value> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|scope| {
+                let entry = serde_json::json!({
+                    "url": "https://packages.example/npm/",
+                    "auth": {"type": "env", "variable": SCOPED}
+                });
+                (scope.to_owned(), entry)
+            })
+            .collect();
+        let registry = registry_from_settings(
+            serde_json::json!({
+                "url": "https://packages.example/npm",
+                "auth": {"type": "env", "variable": DEFAULT},
+                "scoped": scoped
+            }),
+            &[(DEFAULT, "default-token"), (SCOPED, "scoped-token")],
+        );
+
+        assert_eq!(bearer(&registry, "demo").unwrap(), "Bearer default-token");
+        assert_eq!(
+            bearer(&registry, "@a/demo").unwrap(),
+            "Bearer default-token"
+        );
+        assert_eq!(registry.auth_headers.len(), 1);
     }
 
     #[tokio::test]

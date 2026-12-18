@@ -203,14 +203,15 @@ fn scoped_route_logs(config: &NpmRegistryConfig) -> Vec<(&str, ScopedRouteLog)> 
     let mut logs: Vec<_> = config
         .project
         .scoped
-        .iter()
-        .map(|(scope, route)| {
-            let log = match (config.scoped_url(scope), route) {
-                (Some(url), _) => ScopedRouteLog::Settings(registry_host(url)),
-                (None, ProjectNpmRoute::Url(url)) => ScopedRouteLog::Project(registry_host(url)),
-                (None, ProjectNpmRoute::Blocked) => ScopedRouteLog::Blocked,
+        .keys()
+        .filter_map(|scope| {
+            let log = match config.scoped_route(scope)? {
+                NpmRoute::Explicit(url) => ScopedRouteLog::Settings(registry_host(url)),
+                NpmRoute::Project(url) => ScopedRouteLog::Project(registry_host(url)),
+                NpmRoute::Blocked => ScopedRouteLog::Blocked,
+                NpmRoute::BuiltIn => return None,
             };
-            (scope.as_str(), log)
+            Some((scope.as_str(), log))
         })
         .collect();
     logs.sort_unstable_by_key(|(scope, _)| *scope);

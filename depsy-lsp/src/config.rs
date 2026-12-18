@@ -414,6 +414,16 @@ impl NpmRegistryConfig {
             .and_then(|(_, cfg)| nonblank_url(&cfg.url))
     }
 
+    /// Route of a scope that has its own mapping.
+    ///
+    /// An explicit LSP setting wins over the project route.
+    pub(crate) fn scoped_route(&self, scope: &str) -> Option<NpmRoute<'_>> {
+        if let Some(url) = self.scoped_url(scope) {
+            return Some(NpmRoute::Explicit(url));
+        }
+        self.project.scoped.get(scope).map(NpmRoute::from)
+    }
+
     pub(crate) fn default_route(&self) -> NpmRoute<'_> {
         if let Some(url) = self.url.as_deref().and_then(nonblank_url) {
             return NpmRoute::Explicit(url);
@@ -430,11 +440,8 @@ impl NpmRegistryConfig {
             .strip_prefix('@')
             .and_then(|p| p.split_once('/'))
         {
-            if let Some(url) = self.scoped_url(scope) {
-                return NpmRoute::Explicit(url);
-            }
-            if let Some(route) = self.project.scoped.get(scope) {
-                return route.into();
+            if let Some(route) = self.scoped_route(scope) {
+                return route;
             }
             if self.project.block_unmapped_scopes {
                 return NpmRoute::Blocked;

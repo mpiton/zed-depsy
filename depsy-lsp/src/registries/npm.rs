@@ -813,6 +813,7 @@ mod tests {
             },
             ..Default::default()
         };
+        let previous = std::env::var_os(VARIABLE);
         // SAFETY: serial_test ensures this test runs exclusively, preventing race conditions
         unsafe {
             std::env::set_var(VARIABLE, "test-token");
@@ -821,7 +822,10 @@ mod tests {
             NpmRegistry::with_client_and_config(create_shared_client().unwrap(), &config);
         // SAFETY: serial_test ensures this test runs exclusively, preventing race conditions
         unsafe {
-            std::env::remove_var(VARIABLE);
+            match previous {
+                Some(value) => std::env::set_var(VARIABLE, value),
+                None => std::env::remove_var(VARIABLE),
+            }
         }
 
         let default = registry.get_registry_url("demo");

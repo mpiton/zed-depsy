@@ -217,6 +217,13 @@ fn suppress_warning_markers(
     let hide_inline = options.inline_mode == InlineMode::Off;
     let mut removed_warning = false;
 
+    // A deprecation the user's own filter hides was never going to show in
+    // the hint, so dropping it here does not count as a removed warning.
+    let ecosystem = file_type.to_ecosystem();
+    if config.deprecated.hints().hides_dependency(dep, ecosystem) {
+        info.hide_deprecation();
+    }
+
     if hide_inline || published == Some(DependencyWarning::Yanked) {
         removed_warning |= info.is_version_yanked(dep.effective_version());
         info.yanked_versions.clear();

@@ -4170,6 +4170,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn deprecation_hidden_by_the_user_keeps_the_checkmark_in_every_inline_mode() {
+        use serde_json::json;
+
+        let (service, _socket) = tower_lsp::LspService::new(DepsyBackend::in_memory);
+        let backend = service.inner();
+        let uri = Url::parse("file:///hints/Cargo.toml").unwrap();
+        let dep = make_dep("example", "1.0.0", None);
+        let unmaintained = || Vulnerability {
+            unmaintained: true,
+            ..advisory("RUSTSEC-1")
+        };
+        let allowed = json!({ "allow": ["example"] });
+        let hints_off = json!({ "show_in_hints": false });
+        for (deprecated_config, deprecated, advisories, expected) in [
+            (allowed.clone(), true, vec![], Some(" ✓")),
+            (hints_off.clone(), true, vec![], Some(" ✓")),
+            (allowed.clone(), false, vec![unmaintained()], Some(" ✓")),
+            (hints_off, false, vec![unmaintained()], Some(" ✓")),
+            (json!({}), true, vec![], None),
+            (json!({}), false, vec![unmaintained()], None),
+            (allowed, true, vec![advisory("CVE-1")], None),
+        ] {
+            cache_hint_document(
+                backend,
+                &uri,
+                &dep,
+                VersionInfo {
+                    latest: Some(dep.version.clone()),
+                    deprecated,
+                    ..Default::default()
+                },
+                advisories.clone(),
+            )
+            .await;
+            for inline in ["off", "compact"] {
+                *backend.config.write().unwrap() = Config::from_init_options(Some(json!({
+                    "diagnostics": { "inline": inline },
+                    "deprecated": deprecated_config,
+                })))
+                .unwrap();
+                assert_eq!(
+                    single_hint_label(backend, &uri).await.as_deref(),
+                    expected,
+                    "{inline} {deprecated_config} deprecated={deprecated} {advisories:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hover_on_an_ignored_package_skips_the_registry() {
         // Given a package ignored by a glob, with nothing cached

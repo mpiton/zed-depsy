@@ -230,16 +230,17 @@ mod tests {
     /// The update a hint drawn on `MANIFEST` at `DOCUMENT_VERSION` carries.
     fn update_from_hint() -> NpmUpdate {
         let dep = NpmParser::new().parse(MANIFEST).remove(0);
-        NpmUpdate {
-            document: VersionedTextDocumentIdentifier::new(
-                Url::parse("file:///example/package.json").unwrap(),
-                DOCUMENT_VERSION,
-            ),
-            start: Position::new(dep.version_span.line, dep.version_span.line_start),
-            name: dep.name,
-            original: dep.version,
-            target: "1.2.6".into(),
-        }
+        let document = VersionedTextDocumentIdentifier::new(
+            Url::parse("file:///example/package.json").unwrap(),
+            DOCUMENT_VERSION,
+        );
+        let Some(InlayHintLabel::LabelParts(parts)) =
+            breakdown_label("", vec![("patch", Version::new(1, 2, 6))], &dep, &document)
+        else {
+            panic!("expected a clickable label");
+        };
+        let command = parts.into_iter().find_map(|part| part.command).unwrap();
+        serde_json::from_value(command.arguments.unwrap().remove(0)).unwrap()
     }
 
     #[test]
@@ -264,10 +265,17 @@ mod tests {
     }
 
     #[test]
-    fn build_edit_rejects_a_newer_document_version() {
-        let result = build_edit(MANIFEST, DOCUMENT_VERSION + 1, update_from_hint());
+    fn build_edit_rejects_a_different_document_version() {
+        // Reopening a document resets its version, so it can also go down.
+        for version in [DOCUMENT_VERSION + 1, DOCUMENT_VERSION - 1] {
+            let result = build_edit(MANIFEST, version, update_from_hint());
 
-        assert_eq!(result.err(), Some("the document version changed"));
+            assert_eq!(
+                result.err(),
+                Some("the document version changed"),
+                "version {version}"
+            );
+        }
     }
 
     #[test]

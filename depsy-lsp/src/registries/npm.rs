@@ -156,7 +156,8 @@ fn default_auth(config: &NpmRegistryConfig) -> Option<(String, Option<HeaderMap>
 struct ScopedTokenConflict<'a> {
     winner: &'a str,
     loser: &'a str,
-    /// Host only: the URL path can identify a private repository.
+    /// Host, plus the port when it is not the default one. Never the URL path, which
+    /// can identify a private repository.
     host: Option<String>,
 }
 

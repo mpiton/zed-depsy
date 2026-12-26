@@ -36,7 +36,7 @@ clap = { version = "4.6.6", features = ["derive"] }
 futures = "0.3.34"
 taplo = "0.14"
 hashbrown = { version = "0.17.1", features = ["serde"] }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 url = "2.5"
 async-trait = "0.1"
 json-spanned-value = "0.2.2"

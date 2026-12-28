@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Bumped `quick-xml` from 0.42 to 0.43 and `rusqlite` from 0.43 to 0.44, and
+  refreshed the language server, extension and fuzz lockfiles.
+  `scheduled-thread-pool` stays at 0.2.7 in the language server lockfile: 0.2.8
+  pulls in `parking_lot` 0.13, which needs Rust 1.95 while the crate declares
+  1.94.
+
+### Security
+
+- Updated `serde_json` from 1.0.154 to 1.0.157 in the extension and fuzz
+  lockfiles to fix RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## [2.3.0] - 2026-12-18
 
 ### Added

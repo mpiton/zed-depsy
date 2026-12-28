@@ -5,6 +5,7 @@
 //!
 //! The [`crates_io`](super::crates_io) client reads the crates.io index through the same code.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -105,7 +106,7 @@ pub(super) async fn fetch_index(
 
 /// Parses an index file: one JSON entry per line, oldest version first.
 ///
-/// Entries that do not parse are skipped with a warning. The version lists are returned newest
+/// Entries that do not parse are skipped with a warning. The version lists are returned highest
 /// first, since the completions label the first version as the latest.
 fn parse_index(name: &str, body: &str) -> VersionInfo {
     let mut info = VersionInfo::default();
@@ -132,22 +133,26 @@ fn parse_index(name: &str, body: &str) -> VersionInfo {
         }
     }
 
-    info.latest = highest(info.versions.iter().filter(|v| !is_prerelease_rust(v)));
-    info.latest_prerelease = highest(info.versions.iter().filter(|v| is_prerelease_rust(v)));
-    let highest_yanked = highest(info.yanked_versions.iter());
-    let highest_available = highest(info.versions.iter());
-    info.yanked = highest_yanked.is_some_and(|yanked| {
-        highest_available.is_none_or(|available| precedence(&yanked) > precedence(&available))
+    // Not the publication order: a backport may be published after the highest version
+    info.versions
+        .sort_by_cached_key(|version| Reverse(precedence(version)));
+    info.yanked_versions
+        .sort_by_cached_key(|version| Reverse(precedence(version)));
+
+    let highest = |prerelease: bool| {
+        let mut versions = info.versions.iter();
+        versions
+            .find(|version| is_prerelease_rust(version) == prerelease)
+            .cloned()
+    };
+    info.latest = highest(false);
+    info.latest_prerelease = highest(true);
+    info.yanked = info.yanked_versions.first().is_some_and(|yanked| {
+        info.versions
+            .first()
+            .is_none_or(|available| precedence(yanked) > precedence(available))
     });
-
-    info.versions.reverse();
-    info.yanked_versions.reverse();
     info
-}
-
-/// Highest of `versions` by semver precedence.
-fn highest<'a>(versions: impl Iterator<Item = &'a String>) -> Option<String> {
-    versions.max_by_key(|version| precedence(version)).cloned()
 }
 
 /// Semver rank of `version`; a version that does not parse ranks lowest.
@@ -265,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn index_versions_are_listed_newest_first() {
+    fn index_versions_are_listed_highest_first() {
         // Given an index file, which lists the oldest version first
         let body = concat!(
             r#"{"name":"a","vers":"1.0.0","yanked":false}"#,
@@ -283,7 +288,7 @@ mod tests {
         // When it is parsed
         let info = parse_index("a", body);
 
-        // Then both lists start with the newest version
+        // Then both lists start with the highest version
         assert_eq!(info.versions, ["2.0.0", "2.0.0-rc.1", "1.0.0"]);
         assert_eq!(info.yanked_versions, ["1.1.0", "1.0.1"]);
         assert_eq!(info.latest.as_deref(), Some("2.0.0"));
@@ -292,9 +297,15 @@ mod tests {
     }
 
     #[test]
-    fn latest_is_the_highest_version_even_when_a_backport_is_published_after_it() {
+    fn a_backport_is_listed_below_the_highest_version_published_before_it() {
         let body = concat!(
+            r#"{"name":"a","vers":"1.0.9"}"#,
+            "\n",
+            r#"{"name":"a","vers":"2.0.1","yanked":true}"#,
+            "\n",
             r#"{"name":"a","vers":"2.0.0"}"#,
+            "\n",
+            r#"{"name":"a","vers":"1.0.11","yanked":true}"#,
             "\n",
             r#"{"name":"a","vers":"1.0.10"}"#,
             "\n",
@@ -303,7 +314,8 @@ mod tests {
         let info = parse_index("a", body);
 
         assert_eq!(info.latest.as_deref(), Some("2.0.0"));
-        assert_eq!(info.versions, ["1.0.10", "2.0.0"]);
+        assert_eq!(info.versions, ["2.0.0", "1.0.10", "1.0.9"]);
+        assert_eq!(info.yanked_versions, ["2.0.1", "1.0.11"]);
     }
 
     #[test]

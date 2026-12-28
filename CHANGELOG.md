@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `https://index.crates.io`, which has no rate limit, so a large `Cargo.toml` no
   longer waits one second per dependency. Descriptions, links and licenses still
   come from the crates.io API, one request per second, and show up once loaded.
+  A crate written with `-` for `_`, or the reverse, also needs one API request to
+  find its published name.
   Behind a firewall, allow `https://index.crates.io` as well as
   `https://crates.io`.
 
@@ -25,8 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - crates.io lookups no longer read versions from the API, which stops returning
   them on 2027-02-01. Every lookup would have failed from that day (#480).
-- Completions for a crate of an alternative Cargo registry list the newest
+- Completions for a crate of an alternative Cargo registry list the highest
   version first, instead of giving the oldest one the `[Latest]` label.
+- Completions for a crates.io package no longer give the `[Latest]` label to a
+  backport published after the highest version.
 
 ### Security
 

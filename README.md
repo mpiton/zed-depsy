@@ -742,7 +742,7 @@ Yes, with limitations. Cached packages stay available offline for 7 days after t
 
 | Language | Registry | URL |
 |----------|----------|-----|
-| Rust | crates.io (+ alternative registries) | https://crates.io |
+| Rust | crates.io (+ alternative registries) | https://crates.io, https://index.crates.io |
 | JavaScript/TypeScript | npm | https://registry.npmjs.org |
 | Python | PyPI | https://pypi.org |
 | Go | Go Proxy | https://proxy.golang.org |

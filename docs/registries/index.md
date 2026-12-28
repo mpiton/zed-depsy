@@ -69,7 +69,7 @@ VersionInfo {
 - The index gives the versions, their yanked status and their release dates, without rate limit
 - The API gives the description, links and license, with strict rate limiting (1 req/s enforced)
 - The API is called in the background: versions show up first, then the metadata
-- Name normalization: `foo-bar` = `foo_bar`
+- Name normalization: `foo-bar` = `foo_bar`. The index only has the published name, so the other spelling costs one API request
 - `yanked` field for withdrawn versions
 - [Documentation](https://crates.io/data-access)
 - **Alternative registries**: Depsy also supports querying alternative Cargo registries (Kellnr, Cloudsmith, etc.) via the sparse index protocol. See [Private Registries]({% link registries/private.md %}) for configuration.

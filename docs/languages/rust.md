@@ -221,7 +221,7 @@ criterion = "0.5"                                    # ✓
 
 ### Rate Limiting
 
-The crates.io API has a strict rate limit (1 req/s). Versions come from the sparse index, which has none, so they do not wait for it. Descriptions, links and licenses load in the background, one crate per second: with a large `Cargo.toml` they can take a few minutes to all show up the first time.
+The crates.io API has a strict rate limit (1 req/s). Versions come from the sparse index, which has none, so they do not wait for it. The exception is a crate written with `-` for `_`, or the reverse: Depsy asks the API for its published name first. Descriptions, links and licenses load in the background, one crate per second: with a large `Cargo.toml` they can take a few minutes to all show up the first time.
 
 ### Name Normalization
 

@@ -37,7 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated `serde_json` from 1.0.154 to 1.0.157 in the extension and fuzz
   lockfiles to fix RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 - Replaced `chrono`, which is unmaintained (RUSTSEC-2026-0543), with `jiff` in
-  the language server. Release dates already in the cache stay readable (#482).
+  the language server. Release dates already in the cache stay readable. Reports
+  still print the local date, or the UTC date when the system's time zone cannot
+  be found (#482).
 
 ## [2.3.0] - 2026-12-18
 

@@ -274,7 +274,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn published_dates_with_an_offset_are_kept() {
+    async fn published_dates_are_converted_to_utc() {
         use serde_json::json;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
@@ -286,7 +286,7 @@ mod tests {
                     "items": [
                         {"catalogEntry": {
                             "version": "2.0.0",
-                            "published": "2024-01-02T03:04:05.1234567+00:00"
+                            "published": "2024-01-02T05:04:05.1234567+02:00"
                         }},
                         // NuGet dates unlisted packages 1900
                         {"catalogEntry": {

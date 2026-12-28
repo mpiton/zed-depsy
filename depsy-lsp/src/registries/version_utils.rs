@@ -8,9 +8,13 @@
 ///
 /// Uses semver-compatible prerelease detection. A version is considered
 /// a prerelease if it contains a hyphen (prerelease separator) or common
-/// prerelease identifiers.
+/// prerelease identifiers. Build metadata does not count: `0.4.91+curl-8.22.0`
+/// is a stable version.
 pub fn is_prerelease_rust(version: &str) -> bool {
-    let v = version.to_lowercase();
+    let v = version
+        .split_once('+')
+        .map_or(version, |(precedence, _build)| precedence)
+        .to_lowercase();
     v.contains('-') || v.contains("alpha") || v.contains("beta") || v.contains("rc")
 }
 
@@ -103,6 +107,13 @@ mod tests {
         assert!(is_prerelease_rust("1.0.0-ALPHA"));
         assert!(!is_prerelease_rust("1.0.0"));
         assert!(!is_prerelease_rust("2.3.4"));
+    }
+
+    #[test]
+    fn rust_build_metadata_does_not_make_a_prerelease() {
+        assert!(!is_prerelease_rust("0.4.91+curl-8.22.0"));
+        assert!(!is_prerelease_rust("1.0.0+arch"));
+        assert!(is_prerelease_rust("1.0.0-alpha.1+build-2"));
     }
 
     #[test]

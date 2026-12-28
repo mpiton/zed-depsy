@@ -496,6 +496,26 @@ impl HybridCache {
             }
         }
     }
+
+    /// Applies `change` to the value of `key` in both layers, without making it look newer
+    ///
+    /// Does nothing when the key is not cached. If the disk write fails, the change stays in
+    /// memory only
+    pub async fn update(
+        &self,
+        key: &str,
+        change: impl Fn(&mut VersionInfo) + Clone + Send + 'static,
+    ) {
+        // Disk first: a read that promotes the old row meanwhile is then corrected below
+        if let Some(ref sqlite) = self.sqlite
+            && let Err(err) = sqlite.update(key, change.clone()).await
+        {
+            tracing::warn!("SQLite cache update of '{key}' failed: {err}");
+        }
+        if let Some(mut entry) = self.memory.entries.get_mut(key) {
+            change(&mut entry.data);
+        }
+    }
 }
 
 impl ReadCache for HybridCache {
@@ -1084,6 +1104,62 @@ mod tests {
             assert!(cache.memory.contains(key).await);
             assert!(sqlite.get(key).await.is_some());
         }
+    }
+
+    fn describe(info: &mut VersionInfo) {
+        info.description = Some("A framework".to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_update_changes_both_layers_and_keeps_the_age() {
+        // Given an entry fetched a while ago
+        let age = TEST_WINDOW / 2;
+        let cache = hybrid_with_test_windows();
+        cache
+            .insert_many(vec![(
+                "key".to_string(),
+                create_test_version_info(),
+                Instant::now() - age,
+            )])
+            .await;
+
+        // When it is updated
+        cache.update("key", describe).await;
+
+        // Then both layers have the change, and still expire when they did
+        let entry = cache.memory.entries.get("key").unwrap().clone();
+        assert_eq!(entry.data.description.as_deref(), Some("A framework"));
+        assert!(entry.inserted_at.elapsed() >= age);
+        let sqlite = cache.sqlite.as_ref().unwrap();
+        let row = sqlite.read("key", false).await.unwrap();
+        assert_eq!(row.value.description.as_deref(), Some("A framework"));
+        assert_eq!(row.value.versions, ["1.0.0"]);
+        assert!(row.age >= age);
+        assert_eq!(row.ttl, TEST_WINDOW);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_update_of_an_unknown_key_adds_nothing() {
+        let cache = HybridCache::in_memory();
+
+        cache.update("key", describe).await;
+
+        assert!(cache.get_stale("key").await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_update_reaches_memory_when_the_disk_write_fails() {
+        // Given a cached entry, and a disk layer that fails from now on
+        let cache = HybridCache::in_memory();
+        cache
+            .insert("key".to_string(), create_test_version_info())
+            .await;
+        cache.sqlite.as_ref().unwrap().drop_table_for_test();
+
+        cache.update("key", describe).await;
+
+        let info = cache.get("key").await.unwrap();
+        assert_eq!(info.description.as_deref(), Some("A framework"));
     }
 
     #[tokio::test]

@@ -82,9 +82,9 @@ struct RefreshState {
 }
 
 /// A package open documents depend on, and the documents to republish when it changes.
-struct RefreshTarget {
+pub(super) struct RefreshTarget {
     fetch: FetchTarget,
-    users: BTreeSet<Url>,
+    pub(super) users: BTreeSet<Url>,
 }
 
 /// An open document that needs another OSV query.
@@ -101,7 +101,7 @@ impl ProcessingContext {
     ///
     /// Local dependencies, npm aliases of another package and ignored
     /// dependencies are left out.
-    fn collect_refresh_targets(&self) -> HashMap<String, RefreshTarget> {
+    pub(super) fn collect_refresh_targets(&self) -> HashMap<String, RefreshTarget> {
         let ignored = ignored_packages(&self.config);
         let registries = configured_registries(&self.config);
         let mut targets: HashMap<String, RefreshTarget> = HashMap::new();
@@ -128,7 +128,7 @@ impl ProcessingContext {
     }
 
     /// Republishes `uris` and asks the editor to refresh its inlay hints.
-    async fn republish(&self, uris: &BTreeSet<Url>) {
+    pub(super) async fn republish(&self, uris: &BTreeSet<Url>) {
         if uris.is_empty() {
             return;
         }
@@ -182,7 +182,7 @@ impl ProcessingContext {
                         if let Some(target) = targets.get(&target.key) {
                             uris.extend(target.users.iter().cloned());
                         }
-                        fetched.push((target.key, info, started));
+                        fetched.push((target, info, started));
                     }
                     Err(e) => {
                         let retry_in = state.backoff.failed(&target.key, Instant::now());
@@ -202,7 +202,7 @@ impl ProcessingContext {
                 fetched.len(),
                 uris.len()
             );
-            self.version_cache.insert_many(fetched).await;
+            self.cache_fetched(fetched).await;
             self.republish(&uris).await;
         }
         refreshed
@@ -326,19 +326,19 @@ pub(super) fn spawn_refresh_task(ctx: ProcessingContext, interval: Duration) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::future::poll_fn;
 
     use futures::SinkExt;
     use serde_json::{Value, json};
     use tokio::sync::mpsc::UnboundedReceiver;
     use tower_lsp::LanguageServer;
-    use tower_lsp::LspService;
     use tower_lsp::jsonrpc::{Request, Response};
     use tower_lsp::lsp_types::{
         InlayHintLabel, InlayHintParams, Position, Range, TextDocumentIdentifier,
         WorkDoneProgressParams,
     };
+    use tower_lsp::{ClientSocket, LspService};
     use tower_service::Service;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -410,7 +410,14 @@ mod tests {
     async fn observed_service_with(
         options: Value,
     ) -> (LspService<DepsyBackend>, UnboundedReceiver<Request>) {
-        let (mut service, socket) = LspService::new(DepsyBackend::in_memory);
+        observe(LspService::new(DepsyBackend::in_memory), options).await
+    }
+
+    /// Initializes a service with `options` as its settings, and collects what it sends the editor.
+    pub(in crate::backend) async fn observe(
+        (mut service, socket): (LspService<DepsyBackend>, ClientSocket),
+        options: Value,
+    ) -> (LspService<DepsyBackend>, UnboundedReceiver<Request>) {
         let (mut requests, mut responses) = socket.split();
         let (seen, observed) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -437,7 +444,10 @@ mod tests {
     }
 
     /// Waits for a message of `wanted_method` and returns its params.
-    async fn next_message(observed: &mut UnboundedReceiver<Request>, wanted_method: &str) -> Value {
+    pub(in crate::backend) async fn next_message(
+        observed: &mut UnboundedReceiver<Request>,
+        wanted_method: &str,
+    ) -> Value {
         tokio::time::timeout(PATIENCE, async {
             loop {
                 let request = observed.recv().await.expect("the service stopped");

@@ -56,7 +56,8 @@
 //!
 //! | Registry | Rate Limit | Notes |
 //! |----------|------------|-------|
-//! | crates.io | 1 req/s | **Strict** - client-side enforced |
+//! | crates.io index (versions) | No limit | CDN-cached |
+//! | crates.io API (metadata) | 1 req/s | **Strict** - client-side enforced |
 //! | npm | ≤1 req/s recommended | No official limit; IP blocking for abuse |
 //! | PyPI | No official limit | CDN-cached; be respectful |
 //! | Go Proxy | Fair use | No hard limit |

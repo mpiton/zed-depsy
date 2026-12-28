@@ -24,7 +24,8 @@ Information about supported package registries and their APIs.
 
 | Registry | Ecosystem | Base URL | Rate Limit |
 |----------|-----------|----------|------------|
-| crates.io | Rust | `https://crates.io/api/v1` | 1 req/s |
+| crates.io (versions) | Rust | `https://index.crates.io` | None |
+| crates.io (metadata) | Rust | `https://crates.io/api/v1` | 1 req/s |
 | npm | Node.js | `https://registry.npmjs.org` | ~1 req/s |
 | PyPI | Python | `https://pypi.org/pypi` | ~20 req/s |
 | Go Proxy | Go | `https://proxy.golang.org` | Fair use |
@@ -62,10 +63,13 @@ VersionInfo {
 ### crates.io
 
 **Ecosystem:** Rust
-**Endpoint:** `GET https://crates.io/api/v1/crates/{name}`
+**Versions endpoint:** `GET https://index.crates.io/{prefix}/{name}` ([sparse index](https://doc.rust-lang.org/cargo/reference/registry-index.html))
+**Metadata endpoint:** `GET https://crates.io/api/v1/crates/{name}?include=default_version`
 
-- Strict rate limiting (1 req/s enforced)
-- Name normalization: `foo-bar` = `foo_bar`
+- The index gives the versions, their yanked status and their release dates, without rate limit
+- The API gives the description, links and license, with strict rate limiting (1 req/s enforced)
+- The API is called in the background: versions show up first, then the metadata
+- Name normalization: `foo-bar` = `foo_bar`. The index only has the published name, so the other spelling costs one API request
 - `yanked` field for withdrawn versions
 - [Documentation](https://crates.io/data-access)
 - **Alternative registries**: Depsy also supports querying alternative Cargo registries (Kellnr, Cloudsmith, etc.) via the sparse index protocol. See [Private Registries]({% link registries/private.md %}) for configuration.
@@ -155,6 +159,7 @@ Ensure these URLs are accessible through your firewall:
 
 ```text
 https://crates.io
+https://index.crates.io
 https://registry.npmjs.org
 https://pypi.org
 https://proxy.golang.org
@@ -169,7 +174,7 @@ https://api.osv.dev
 
 ### Rate Limit Errors (429)
 
-- **crates.io**: Wait 1 second between requests (automatic)
+- **crates.io**: Wait 1 second between API requests (automatic)
 - **Other registries**: Implement backoff, use caching
 
 ### Package Not Found

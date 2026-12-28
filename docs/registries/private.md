@@ -118,6 +118,7 @@ token = "Bearer my-token-here"
 | **Kellnr** | Self-hosted, small teams | `https://kellnr.example.com/api/v1/crates` |
 | **Cloudsmith** | Cloud-hosted private registry | `https://dl.cloudsmith.io/basic/org/repo/cargo/index/` |
 | **Artifactory** | Enterprise artifact management | `https://artifactory.company.com/cargo-local` |
+| **Depot Packages** | Cloud-hosted private registry | `https://packages.depot.dev/org-id/cargo/repo/index/` |
 
 ### Cache Behavior
 
@@ -199,6 +200,7 @@ Scope names in configuration should **not** include the `@` prefix. Use `"compan
 | **GitHub Packages** | GitHub-integrated CI/CD | `https://npm.pkg.github.com` |
 | **GitLab Packages** | GitLab-integrated CI/CD | `https://gitlab.company.com/api/v4/packages/npm/` |
 | **AWS CodeArtifact** | AWS-native artifact management | `https://domain-123456789012.d.codeartifact.region.amazonaws.com/npm/repo/` |
+| **Depot Packages** | Cloud-hosted private registry and npm cache | `https://packages.depot.dev/org-id/npm/repo/` |
 
 ## Authentication
 

@@ -3,7 +3,6 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use jiff::ZonedDateTime;
 use tower_lsp::{LspService, Server};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -222,7 +221,7 @@ async fn run_scan(
     use depsy_lsp::registries::VulnerabilitySeverity;
     use depsy_lsp::reports::{
         TransitiveVulnerabilityReportEntry, VulnerabilityReportEntry, VulnerabilitySummary,
-        fmt_html_report,
+        fmt_html_report, report_date,
     };
     use depsy_lsp::vulnerabilities::{
         DirectRoots, Ecosystem, VulnerabilityQuery, cache::VulnCacheKey, normalize_version_for_osv,
@@ -587,7 +586,7 @@ async fn run_scan(
         OutputFormat::Markdown => {
             println!("# Vulnerability Report\n");
             println!("**File**: {}", file.display());
-            println!("**Date**: {}\n", ZonedDateTime::now().strftime("%Y-%m-%d"));
+            println!("**Date**: {}\n", report_date());
             println!("## Summary\n");
             println!("| Severity | Count |");
             println!("|----------|-------|");

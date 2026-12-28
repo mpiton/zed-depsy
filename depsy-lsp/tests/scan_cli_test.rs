@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(unix)]
+use jiff::{Timestamp, tz::Offset};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -353,24 +355,28 @@ async fn scan_report_date(output: &str, marker: &str, time_zone: &str) -> String
 #[cfg(unix)]
 #[tokio::test]
 async fn reports_print_the_local_date_as_year_month_day() {
+    let date_at = |offset: Offset| offset.to_datetime(Timestamp::now()).date().to_string();
+
     for (output, marker) in [
         ("markdown", "**Date**: "),
         ("html", "<strong>Date:</strong> "),
     ] {
-        // Given two zones 26 hours apart, which are never on the same day.
-        // POSIX offsets count west of UTC, so these are UTC+14 and UTC-12.
-        let east = scan_report_date(output, marker, "EAST-14").await;
-        let west = scan_report_date(output, marker, "WEST+12").await;
+        // Two zones 26 hours apart are never on the same day, so at least one
+        // is not on the UTC date. POSIX offsets count west of UTC.
+        for (time_zone, offset) in [
+            ("EAST-14", Offset::constant(14)),
+            ("WEST+12", Offset::constant(-12)),
+        ] {
+            let before = date_at(offset);
+            let printed = scan_report_date(output, marker, time_zone).await;
+            let after = date_at(offset);
 
-        // Then each report has its own zone's date
-        for date in [&east, &west] {
-            let shape: String = date
-                .chars()
-                .map(|c| if c.is_ascii_digit() { '0' } else { c })
-                .collect();
-            assert_eq!(shape, "0000-00-00", "{output} report date: {date}");
+            // The two differ only when midnight passes during the scan
+            assert!(
+                printed == before || printed == after,
+                "{output} report in {time_zone}: got {printed}, expected {before} or {after}"
+            );
         }
-        assert!(west < east, "{output}: {west} should be before {east}");
     }
 }
 

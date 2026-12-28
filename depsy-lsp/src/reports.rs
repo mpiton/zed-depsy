@@ -68,6 +68,15 @@ pub struct TransitiveVulnerabilityReportEntry {
     pub via_direct: String,
 }
 
+/// Returns today's date in the local time zone, as every report prints it.
+///
+/// The format is `YYYY-MM-DD`. The date is the UTC one when the local time
+/// zone cannot be found.
+#[must_use]
+pub fn report_date() -> String {
+    ZonedDateTime::now().strftime("%Y-%m-%d").to_string()
+}
+
 /// Returns an <code>[fmt::Display] + [fmt::Debug]</code> implementation
 /// which produces a Markdown-formatted vulnerability report.
 ///
@@ -87,11 +96,7 @@ pub fn fmt_markdown_report(
              **File**: {}",
             uri.path()
         )?;
-        writeln!(
-            f,
-            "**Date**: {}\n",
-            ZonedDateTime::now().strftime("%Y-%m-%d")
-        )?;
+        writeln!(f, "**Date**: {}\n", report_date())?;
         writeln!(
             f,
             "## Summary\n\
@@ -177,7 +182,7 @@ pub fn fmt_html_report(
     transitive: &[TransitiveVulnerabilityReportEntry],
 ) -> impl fmt::Display + fmt::Debug {
     let file_e = html_escape(file);
-    let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
+    let date = report_date();
 
     fmt::from_fn(move |f| {
         writeln!(f, "<!DOCTYPE html>")?;

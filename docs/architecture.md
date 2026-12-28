@@ -293,7 +293,7 @@ There is no HTTP-level cache. Caching happens at the application layer (see [§7
 
 | Module | Registry | Notes |
 |---|---|---|
-| `crates_io.rs` | crates.io | Used for the canonical cargo registry. |
+| `crates_io.rs` | crates.io | Versions from the sparse index; description, links and license from the rate-limited API, loaded in the background by `backend/crate_metadata.rs`. |
 | `cargo_sparse.rs` | Alternative cargo registries (sparse index) | Per-registry instances stored in `cargo_custom_registries: DashMap<String, Arc<…>>`. |
 | `npm.rs` | npm | At initialization the HTTP client and cache keys use the same registry resolver for LSP settings and project `.npmrc` mappings. |
 | `pypi.rs` | PyPI | JSON API. |

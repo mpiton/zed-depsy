@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduled-thread-pool` stays at 0.2.7 in the language server lockfile: 0.2.8
   pulls in `parking_lot` 0.13, which needs Rust 1.95 while the crate declares
   1.94.
+- The versions of crates.io packages come from the sparse index at
+  `https://index.crates.io`, which has no rate limit, so a large `Cargo.toml` no
+  longer waits one second per dependency. Descriptions, links and licenses still
+  come from the crates.io API, one request per second, and show up once loaded.
+  Behind a firewall, allow `https://index.crates.io` as well as
+  `https://crates.io`.
+
+### Fixed
+
+- crates.io lookups no longer read versions from the API, which stops returning
+  them on 2027-02-01. Every lookup would have failed from that day (#480).
+- Completions for a crate of an alternative Cargo registry list the newest
+  version first, instead of giving the oldest one the `[Latest]` label.
 
 ### Security
 

@@ -121,7 +121,7 @@ Depsy needs network access to package registries and the vulnerability database:
 
 | Service | URL | Purpose |
 |---------|-----|---------|
-| crates.io | `https://crates.io` | Rust packages (+ your alternative registry URLs) |
+| crates.io | `https://crates.io`, `https://index.crates.io` | Rust packages (+ your alternative registry URLs) |
 | npm | `https://registry.npmjs.org` | Node.js packages |
 | PyPI | `https://pypi.org` | Python packages |
 | Go Proxy | `https://proxy.golang.org` | Go modules |

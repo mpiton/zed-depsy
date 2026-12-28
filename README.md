@@ -149,7 +149,7 @@ zed-depsy/
 │   │   │   ├── lockfile_graph.rs # Transitive dependency graph
 │   │   │   └── lockfile_resolver.rs # Manifest ↔ lockfile resolution
 │   │   ├── registries/    # Package registry clients
-│   │   │   ├── crates_io.rs    # crates.io API
+│   │   │   ├── crates_io.rs    # crates.io (sparse index and API)
 │   │   │   ├── cargo_sparse.rs # Cargo alternative registries (sparse index)
 │   │   │   ├── npm.rs          # npm registry
 │   │   │   ├── pypi.rs         # PyPI registry
@@ -670,7 +670,7 @@ security-scan:
 **Solutions:**
 1. Configure system proxy settings (Depsy uses system proxy)
 2. Ensure registry URLs are allowed through corporate firewall:
-   - `https://crates.io`
+   - `https://crates.io` and `https://index.crates.io`
    - `https://registry.npmjs.org`
    - `https://pypi.org`
    - `https://proxy.golang.org`

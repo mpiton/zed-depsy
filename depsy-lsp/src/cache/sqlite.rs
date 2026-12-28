@@ -416,6 +416,47 @@ impl SqliteCache {
         .map_err(|e| anyhow::anyhow!("spawn_blocking join error: {e}"))?
     }
 
+    /// Applies `change` to the row of `key`, which keeps its age and TTL
+    ///
+    /// Does nothing when there is no such row
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the row cannot be read or written; it is then left as it was.
+    pub(crate) async fn update(
+        &self,
+        key: &str,
+        change: impl FnOnce(&mut VersionInfo) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let pool = Arc::clone(&self.pool);
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut conn = pool.get()?;
+            // IMMEDIATE takes the write lock before the read, so the row another window writes
+            // meanwhile is not replaced by the one read here
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let data: String = match tx.query_row(
+                "SELECT data FROM packages WHERE key = ?",
+                [key.as_str()],
+                |row| row.get(0),
+            ) {
+                Ok(data) => data,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            };
+            let mut value: VersionInfo = serde_json::from_str(&data)?;
+            change(&mut value);
+            tx.execute(
+                "UPDATE packages SET data = ? WHERE key = ?",
+                params![serde_json::to_string(&value)?, key],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking join error: {e}"))?
+    }
+
     /// Remove a value from the cache, returning whether it existed
     #[cfg(test)]
     pub async fn remove_with_result(&self, key: &str) -> bool {

@@ -100,7 +100,10 @@ use crate::{
     reports::fmt_markdown_report,
 };
 
+mod crate_metadata;
 mod refresh;
+
+use crate_metadata::MetadataLoads;
 
 /// Registry requests one document pass or background refresh runs at once.
 const FETCH_CONCURRENCY: usize = 5;
@@ -336,6 +339,7 @@ struct ProcessingContext {
     osv_client: Arc<OsvClient>,
     vuln_cache: Arc<VulnerabilityCache>,
     doc_passes: Arc<DocPasses>,
+    metadata_loads: Arc<MetadataLoads>,
 }
 
 /// Parse an npm-ecosystem manifest: the catalogs of a `pnpm-workspace.yaml`,
@@ -546,10 +550,12 @@ impl ProcessingContext {
     ///
     /// One SQLite transaction for the whole manifest instead of one per package.
     async fn fetch_missing(&self, targets: Vec<FetchTarget>) {
+        let mut cached = Vec::new();
         let mut due = Vec::with_capacity(targets.len());
         for target in targets {
             if self.version_cache.contains(&target.key).await {
                 tracing::debug!("Cache hit for '{}' (key: {})", target.name, target.key);
+                cached.push(target);
             } else {
                 tracing::debug!(
                     "Cache miss for '{}' (key: {}), fetching from registry {:?}",
@@ -565,7 +571,7 @@ impl ProcessingContext {
             .fetch_versions(due)
             .filter_map(|(target, result, started)| {
                 futures::future::ready(match result {
-                    Ok(info) => Some((target.key, info, started)),
+                    Ok(info) => Some((target, info, started)),
                     Err(e) => {
                         tracing::error!(
                             "Failed to fetch version info for '{}' (registry: {:?}): {e}",
@@ -578,7 +584,8 @@ impl ProcessingContext {
             })
             .collect()
             .await;
-        self.version_cache.insert_many(fetched).await;
+        self.cache_fetched(fetched).await;
+        self.resume_metadata_load(cached).await;
     }
 
     /// Publishes diagnostics for `uri` from its current document state.
@@ -798,6 +805,8 @@ pub struct DepsyBackend {
     open_buffers: Arc<DashMap<Url, OpenBuffer>>,
     /// Which processing pass owns each open document
     doc_passes: Arc<DocPasses>,
+    /// Which crates had their metadata loaded (see [`crate_metadata`])
+    metadata_loads: Arc<MetadataLoads>,
     /// Background task refreshing open documents (see [`refresh`])
     refresh_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -961,6 +970,7 @@ impl DepsyBackend {
             debounce_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             open_buffers: Arc::new(DashMap::new()),
             doc_passes: Arc::new(DocPasses::default()),
+            metadata_loads: Arc::new(MetadataLoads::default()),
             refresh_task: std::sync::Mutex::new(None),
         }
     }
@@ -1021,6 +1031,7 @@ impl DepsyBackend {
             osv_client: Arc::clone(&*self.osv_client.read().await),
             vuln_cache: Arc::clone(&self.vuln_cache),
             doc_passes: Arc::clone(&self.doc_passes),
+            metadata_loads: Arc::clone(&self.metadata_loads),
         }
     }
 
@@ -1040,18 +1051,23 @@ impl DepsyBackend {
 
         // Fetch from appropriate registry
         let started = std::time::Instant::now();
-        let result = self
-            .create_processing_context()
-            .await
+        let ctx = self.create_processing_context().await;
+        let result = ctx
             .fetch_version_info(file_type, package_name, cargo_registry)
             .await;
 
         match result {
-            Ok(info) => {
+            Ok(mut info) => {
+                let target = FetchTarget {
+                    key: cache_key,
+                    file_type,
+                    name: package_name.to_string(),
+                    registry: cargo_registry.map(str::to_string),
+                };
+                ctx.add_known_metadata(&target, &mut info).await;
                 // With its fetch start like every registry response:
                 // a hover that waited on a slow registry must not replace data a later fetch already stored
-                self.version_cache
-                    .insert_many(vec![(cache_key, info.clone(), started)])
+                ctx.cache_fetched(vec![(target, info.clone(), started)])
                     .await;
                 Some(info)
             }
@@ -3495,7 +3511,7 @@ mod tests {
     }
 
     /// Paths the mock `registry` was asked for, in request order.
-    async fn requested_paths(registry: &wiremock::MockServer) -> Vec<String> {
+    pub(super) async fn requested_paths(registry: &wiremock::MockServer) -> Vec<String> {
         registry
             .received_requests()
             .await

@@ -36,8 +36,8 @@ Depsy reads `Cargo.lock` to show resolved versions and eliminate false-positive 
 
 **crates.io** - The official Rust package registry
 
-- Base URL: `https://crates.io/api/v1`
-- Rate limit: 1 request per second (strictly enforced)
+- Versions: `https://index.crates.io` (sparse index, no rate limit)
+- Description, links and license: `https://crates.io/api/v1`, 1 request per second (strictly enforced)
 - Documentation: [crates.io](https://crates.io)
 
 ### Alternative Registries
@@ -221,10 +221,7 @@ criterion = "0.5"                                    # ✓
 
 ### Rate Limiting
 
-crates.io has strict rate limits (1 req/s). If you see intermittent failures:
-- Wait for the rate limiter to reset
-- Depsy automatically handles rate limiting with delays
-- Large `Cargo.toml` files may take longer on first load
+The crates.io API has a strict rate limit (1 req/s). Versions come from the sparse index, which has none, so they do not wait for it. Descriptions, links and licenses load in the background, one crate per second: with a large `Cargo.toml` they can take a few minutes to all show up the first time.
 
 ### Name Normalization
 

@@ -118,7 +118,7 @@ The extension could not download the language-server release matching its own ve
 
 1. Configure system proxy settings (Depsy uses system proxy)
 2. Ensure registry URLs are allowed through corporate firewall:
-   - `https://crates.io`
+   - `https://crates.io` and `https://index.crates.io`
    - `https://registry.npmjs.org`
    - `https://pypi.org`
    - `https://proxy.golang.org`

@@ -78,8 +78,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -121,9 +121,9 @@ pub struct VersionInfo {
     pub yanked: bool,
     /// List of yanked version numbers (Rust specific)
     pub yanked_versions: Vec<String>,
-    /// Release dates for each version (version string -> DateTime)
+    /// Release dates for each version (version string -> Timestamp)
     #[serde(default)]
-    pub release_dates: HashMap<String, DateTime<Utc>>,
+    pub release_dates: HashMap<String, Timestamp>,
     /// Vulnerabilities discovered in transitive dependencies reached through this package.
     #[serde(default)]
     pub transitive_vulnerabilities: Vec<TransitiveVuln>,
@@ -147,7 +147,7 @@ impl VersionInfo {
     }
 
     /// Get the release date for a specific version
-    pub fn get_release_date(&self, version: &str) -> Option<DateTime<Utc>> {
+    pub fn get_release_date(&self, version: &str) -> Option<Timestamp> {
         self.release_dates.get(version).copied()
     }
 }

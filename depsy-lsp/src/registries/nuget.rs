@@ -67,8 +67,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -241,14 +241,11 @@ impl Registry for NuGetRegistry {
         let deprecated = latest_entry.and_then(|e| e.deprecation.as_ref()).is_some();
 
         // Collect release dates
-        let release_dates: HashMap<String, DateTime<Utc>> = all_versions
+        let release_dates: HashMap<String, Timestamp> = all_versions
             .iter()
             .filter_map(|e| {
-                e.published.as_ref().and_then(|time_str| {
-                    DateTime::parse_from_rfc3339(time_str)
-                        .ok()
-                        .map(|dt| (e.version.clone(), dt.with_timezone(&Utc)))
-                })
+                let released_at = e.published.as_ref()?.parse().ok()?;
+                Some((e.version.clone(), released_at))
             })
             .collect();
 
@@ -275,6 +272,49 @@ impl Registry for NuGetRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn published_dates_are_converted_to_utc() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/registration5-semver1/serilog/index.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{
+                    "@id": "page",
+                    "items": [
+                        {"catalogEntry": {
+                            "version": "2.0.0",
+                            "published": "2024-01-02T05:04:05.1234567+02:00"
+                        }},
+                        // NuGet dates unlisted packages 1900
+                        {"catalogEntry": {
+                            "version": "1.0.0",
+                            "published": "1900-01-01T00:00:00+00:00",
+                            "listed": false
+                        }}
+                    ]
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let registry = NuGetRegistry {
+            client: create_shared_client().unwrap(),
+            base_url: server.uri(),
+        };
+
+        let info = registry.get_version_info("Serilog").await.unwrap();
+
+        assert_eq!(
+            info.get_release_date("2.0.0"),
+            Some("2024-01-02T03:04:05.1234567Z".parse().unwrap())
+        );
+        assert_eq!(
+            info.get_release_date("1.0.0"),
+            Some("1900-01-01T00:00:00Z".parse().unwrap())
+        );
+    }
 
     #[test]
     fn test_is_prerelease() {

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(unix)]
+use jiff::{Timestamp, tz::Offset};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -321,6 +323,61 @@ async fn test_scan_html_output() {
         stdout.trim_end().ends_with("</html>"),
         "expected closing </html> tag"
     );
+}
+
+/// Runs a scan in the given time zone and returns the date its report prints.
+#[cfg(unix)]
+async fn scan_report_date(output: &str, marker: &str, time_zone: &str) -> String {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{ "vulns": [] }, { "vulns": [] }]
+        })))
+        .mount(&server)
+        .await;
+
+    let result = Command::new(depsy_lsp_bin())
+        .env("OSV_ENDPOINT", server.uri())
+        .env("TZ", time_zone)
+        .args(["scan", "--output", output, "--file"])
+        .arg(fixture_path("npm-project-with-lockfile/package.json"))
+        .output()
+        .expect("failed to run depsy-lsp");
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let (_, rest) = stdout
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("no {marker:?} in the report, stdout=\n{stdout}"));
+    rest.split(['\n', '<']).next().unwrap().to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reports_print_the_local_date_as_year_month_day() {
+    let date_at = |offset: Offset| offset.to_datetime(Timestamp::now()).date().to_string();
+
+    for (output, marker) in [
+        ("markdown", "**Date**: "),
+        ("html", "<strong>Date:</strong> "),
+    ] {
+        // Two zones 26 hours apart are never on the same day, so at least one
+        // is not on the UTC date. POSIX offsets count west of UTC.
+        for (time_zone, offset) in [
+            ("EAST-14", Offset::constant(14)),
+            ("WEST+12", Offset::constant(-12)),
+        ] {
+            let before = date_at(offset);
+            let printed = scan_report_date(output, marker, time_zone).await;
+            let after = date_at(offset);
+
+            // The two differ only when midnight passes during the scan
+            assert!(
+                printed == before || printed == after,
+                "{output} report in {time_zone}: got {printed}, expected {before} or {after}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

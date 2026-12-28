@@ -692,6 +692,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_written_with_chrono_is_still_readable() {
+        // Given a row as releases up to 2.3.0 stored it, with dates serialized by `chrono`
+        let data = r#"{
+            "latest": "1.0.1",
+            "latest_prerelease": null,
+            "versions": ["1.0.1", "1.0.0"],
+            "description": null,
+            "homepage": null,
+            "repository": null,
+            "license": null,
+            "vulnerabilities": [],
+            "deprecated": false,
+            "yanked": false,
+            "yanked_versions": [],
+            "release_dates": {
+                "1.0.0": "2024-01-02T03:04:05Z",
+                "1.0.1": "2024-06-07T08:09:10.123456700Z"
+            },
+            "transitive_vulnerabilities": []
+        }"#;
+        let cache = SqliteCache::in_memory().unwrap();
+        cache
+            .pool
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO packages (key, data, inserted_at, ttl_secs) VALUES ('old', ?, ?, 3600)",
+                params![data, current_timestamp()],
+            )
+            .unwrap();
+
+        // When it is read back
+        let info = cache.get("old").await.expect("the row is a cache hit");
+
+        // Then both dates survive, fraction included
+        assert_eq!(info.release_dates.len(), 2);
+        assert_eq!(
+            info.get_release_date("1.0.0"),
+            Some("2024-01-02T03:04:05Z".parse().unwrap())
+        );
+        assert_eq!(
+            info.get_release_date("1.0.1"),
+            Some("2024-06-07T08:09:10.1234567Z".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
     async fn insert_batch_does_not_replace_a_newer_row() {
         // Given a row written later than the batch (another window committed first)
         let cache = SqliteCache::in_memory().unwrap();

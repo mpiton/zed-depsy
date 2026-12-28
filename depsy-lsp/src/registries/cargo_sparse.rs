@@ -8,7 +8,6 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -118,13 +117,8 @@ fn parse_index(name: &str, body: &str) -> VersionInfo {
                 continue;
             }
         };
-        if let Some(date) = entry
-            .pubtime
-            .as_deref()
-            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-        {
-            info.release_dates
-                .insert(entry.vers.clone(), date.with_timezone(&Utc));
+        if let Some(date) = entry.pubtime.as_deref().and_then(|date| date.parse().ok()) {
+            info.release_dates.insert(entry.vers.clone(), date);
         }
         if entry.yanked {
             info.yanked_versions.push(entry.vers);
@@ -349,8 +343,8 @@ mod tests {
         assert_eq!(info.versions, ["1.0.3", "1.0.2", "1.0.1", "1.0.0"]);
         assert_eq!(info.release_dates.len(), 1);
         assert_eq!(
-            info.release_dates["1.0.3"].to_rfc3339(),
-            "2026-01-02T03:04:05+00:00"
+            info.release_dates["1.0.3"].to_string(),
+            "2026-01-02T03:04:05Z"
         );
     }
 

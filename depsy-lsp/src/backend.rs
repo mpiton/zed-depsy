@@ -2520,10 +2520,8 @@ mod tests {
 
     #[test]
     fn test_hover_release_date_uses_effective_version() {
-        use chrono::{TimeZone, Utc};
-
         let dep = make_dep("serde", "^1.0", Some("1.0.200"));
-        let release_date = Utc.with_ymd_and_hms(2025, 1, 15, 0, 0, 0).unwrap();
+        let release_date = "2025-01-15T00:00:00Z".parse().unwrap();
 
         let mut info = VersionInfo {
             latest: Some("1.0.200".to_string()),

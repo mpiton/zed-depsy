@@ -74,8 +74,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -261,22 +261,16 @@ impl GoProxyRegistry {
         &self,
         encoded_path: &str,
         versions: &[String],
-    ) -> HashMap<String, DateTime<Utc>> {
+    ) -> HashMap<String, Timestamp> {
         use futures::future::join_all;
 
         let futures: Vec<_> = versions
             .iter()
             .take(10)
             .map(|v| async move {
-                self.fetch_version_info(encoded_path, v)
-                    .await
-                    .and_then(|info| {
-                        info.time.as_ref().and_then(|time_str| {
-                            DateTime::parse_from_rfc3339(time_str)
-                                .ok()
-                                .map(|dt| (v.clone(), dt.with_timezone(&Utc)))
-                        })
-                    })
+                let info = self.fetch_version_info(encoded_path, v).await?;
+                let released_at = info.time?.parse().ok()?;
+                Some((v.clone(), released_at))
             })
             .collect();
 
@@ -345,6 +339,39 @@ fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn release_dates_come_from_each_version_info() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/github.com/gin-gonic/gin/@v/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v1.9.1\n"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/github.com/gin-gonic/gin/@v/v1.9.1.info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Version": "v1.9.1",
+                "Time": "2023-06-01T02:26:20Z"
+            })))
+            .mount(&server)
+            .await;
+        let registry = GoProxyRegistry {
+            client: create_shared_client().unwrap(),
+            base_url: server.uri(),
+        };
+
+        let info = registry
+            .get_version_info("github.com/gin-gonic/gin")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            info.get_release_date("v1.9.1"),
+            Some("2023-06-01T02:26:20Z".parse().unwrap())
+        );
+    }
 
     #[test]
     fn test_encode_module_path() {

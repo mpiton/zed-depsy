@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use jiff::ZonedDateTime;
 use tower_lsp::{LspService, Server};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -586,7 +587,7 @@ async fn run_scan(
         OutputFormat::Markdown => {
             println!("# Vulnerability Report\n");
             println!("**File**: {}", file.display());
-            println!("**Date**: {}\n", chrono::Local::now().format("%Y-%m-%d"));
+            println!("**Date**: {}\n", ZonedDateTime::now().strftime("%Y-%m-%d"));
             println!("## Summary\n");
             println!("| Severity | Count |");
             println!("|----------|-------|");

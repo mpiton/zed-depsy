@@ -62,8 +62,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -543,7 +543,7 @@ impl Registry for NpmRegistry {
         let repository = pkg.repository.as_ref().and_then(|r| r.url());
 
         // Parse release dates from the time field (excluding "created" and "modified" keys)
-        let release_dates: HashMap<String, DateTime<Utc>> = pkg
+        let release_dates: HashMap<String, Timestamp> = pkg
             .time
             .as_ref()
             .map(|time_map| {
@@ -551,9 +551,8 @@ impl Registry for NpmRegistry {
                     .iter()
                     .filter(|(k, _)| *k != "created" && *k != "modified")
                     .filter_map(|(version, value)| {
-                        DateTime::parse_from_rfc3339(value.as_str()?)
-                            .ok()
-                            .map(|dt| (version.clone(), dt.with_timezone(&Utc)))
+                        let released_at = value.as_str()?.parse().ok()?;
+                        Some((version.clone(), released_at))
                     })
                     .collect()
             })

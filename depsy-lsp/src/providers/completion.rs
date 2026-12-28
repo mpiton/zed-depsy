@@ -9,24 +9,26 @@
 
 use core::fmt::{self, Write};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tower_lsp::lsp_types::*;
 
 use crate::cache::ReadCache;
 use crate::parsers::Dependency;
+
+/// Ages count days of 24 elapsed hours, whatever the calendar says.
+const HOURS_PER_DAY: i64 = 24;
 
 /// Returns an <code>[fmt::Display] + [fmt::Debug]</code> implementation
 /// which formats a release date as a human-readable age string.
 ///
 /// # Side Effects
 ///
-/// The `fmt` implementation calls [`chrono::Utc::now`] to get the current time,
+/// The `fmt` implementation calls [`Timestamp::now`] to get the current time,
 /// so its result is not idempotent.
 #[must_use = "returns a type implementing Display and Debug, which does not have any effects unless they are used"]
-pub fn fmt_release_age(released_at: DateTime<Utc>) -> impl fmt::Display + fmt::Debug {
+pub fn fmt_release_age(released_at: Timestamp) -> impl fmt::Display + fmt::Debug {
     fmt::from_fn(move |f| {
-        let now = Utc::now();
-        let duration = now.signed_duration_since(released_at);
+        let age = Timestamp::now().duration_since(released_at);
 
         let plural_suffix = |amount| {
             fmt::from_fn(move |f| {
@@ -38,15 +40,15 @@ pub fn fmt_release_age(released_at: DateTime<Utc>) -> impl fmt::Display + fmt::D
             })
         };
 
-        if duration.num_seconds() <= 0 {
+        if age.as_secs() <= 0 {
             return f.write_str("just now");
         }
-        let days = duration.num_days();
+        let hours = age.as_hours();
+        let days = hours / HOURS_PER_DAY;
 
         if days == 0 {
-            let hours = duration.num_hours();
             if hours == 0 {
-                let mins = duration.num_minutes();
+                let mins = age.as_mins();
                 if mins < 1 {
                     return f.write_str("just now");
                 }
@@ -152,7 +154,7 @@ pub async fn get_completions(
                             write!(f, "**Latest stable version**\n\n")?;
                         }
                         if let Some(dt) = release_date {
-                            let date_str = dt.format("%Y-%m-%d");
+                            let date_str = dt.strftime("%Y-%m-%d");
                             let age = fmt_release_age(dt);
                             write!(f, "Released: {date_str} ({age})")?;
                         }
@@ -188,8 +190,12 @@ mod tests {
     use crate::cache::{MemoryCache, WriteCache};
     use crate::parsers::Span;
     use crate::registries::VersionInfo;
-    use chrono::Duration;
     use hashbrown::HashMap;
+    use jiff::SignedDuration;
+
+    fn days(count: i64) -> SignedDuration {
+        SignedDuration::from_hours(count * HOURS_PER_DAY)
+    }
 
     fn create_test_dependency(name: &str, version: &str, line: u32) -> Dependency {
         Dependency {
@@ -215,69 +221,86 @@ mod tests {
         }
     }
 
-    fn format_release_age(released_at: DateTime<Utc>) -> String {
+    fn format_release_age(released_at: Timestamp) -> String {
         fmt_release_age(released_at).to_string()
     }
 
     #[test]
     fn test_format_release_age_minutes() {
-        let now = Utc::now();
-        let released = now - Duration::minutes(30);
+        let now = Timestamp::now();
+        let released = now - SignedDuration::from_mins(30);
         let age = format_release_age(released);
         assert_eq!(age, "30 mins ago");
     }
 
     #[test]
     fn test_format_release_age_hours() {
-        let now = Utc::now();
-        let released = now - Duration::hours(5);
+        let now = Timestamp::now();
+        let released = now - SignedDuration::from_hours(5);
         let age = format_release_age(released);
         assert_eq!(age, "5 hours ago");
     }
 
     #[test]
     fn test_format_release_age_yesterday() {
-        let now = Utc::now();
-        let released = now - Duration::days(1);
+        let now = Timestamp::now();
+        let released = now - days(1);
         let age = format_release_age(released);
         assert_eq!(age, "yesterday");
     }
 
     #[test]
+    fn a_day_is_24_elapsed_hours() {
+        let now = Timestamp::now();
+        assert_eq!(
+            format_release_age(now - SignedDuration::from_hours(23)),
+            "23 hours ago"
+        );
+        assert_eq!(
+            format_release_age(now - SignedDuration::from_hours(47)),
+            "yesterday"
+        );
+        assert_eq!(
+            format_release_age(now - SignedDuration::from_hours(48)),
+            "2 days ago"
+        );
+    }
+
+    #[test]
     fn test_format_release_age_days() {
-        let now = Utc::now();
-        let released = now - Duration::days(5);
+        let now = Timestamp::now();
+        let released = now - days(5);
         let age = format_release_age(released);
         assert_eq!(age, "5 days ago");
     }
 
     #[test]
     fn test_format_release_age_weeks() {
-        let now = Utc::now();
-        let released = now - Duration::days(14);
+        let now = Timestamp::now();
+        let released = now - days(14);
         let age = format_release_age(released);
         assert_eq!(age, "2 weeks ago");
     }
 
     #[test]
     fn test_format_release_age_months() {
-        let now = Utc::now();
-        let released = now - Duration::days(60);
+        let now = Timestamp::now();
+        let released = now - days(60);
         let age = format_release_age(released);
         assert_eq!(age, "2 months ago");
     }
 
     #[test]
     fn test_format_release_age_years() {
-        let now = Utc::now();
-        let released = now - Duration::days(400);
+        let now = Timestamp::now();
+        let released = now - days(400);
         let age = format_release_age(released);
         assert_eq!(age, "1 year ago");
     }
 
     #[test]
     fn test_format_release_age_just_now() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let age = format_release_age(now);
         assert_eq!(age, "just now");
     }
@@ -285,11 +308,11 @@ mod tests {
     #[test]
     fn test_format_release_age_future() {
         // Simulate clock skew: release date 5 hours in the future
-        let future = Utc::now() + Duration::hours(5);
+        let future = Timestamp::now() + SignedDuration::from_hours(5);
         assert_eq!(format_release_age(future), "just now");
 
         // Also test small future offsets
-        let near_future = Utc::now() + Duration::minutes(10);
+        let near_future = Timestamp::now() + SignedDuration::from_mins(10);
         assert_eq!(format_release_age(near_future), "just now");
     }
 
@@ -331,10 +354,10 @@ mod tests {
     #[tokio::test]
     async fn test_get_completions_with_release_dates() {
         let cache = MemoryCache::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut release_dates = HashMap::new();
-        release_dates.insert("1.0.200".to_string(), now - Duration::days(2));
-        release_dates.insert("1.0.199".to_string(), now - Duration::days(10));
+        release_dates.insert("1.0.200".to_string(), now - days(2));
+        release_dates.insert("1.0.199".to_string(), now - days(10));
 
         cache
             .insert(
@@ -477,40 +500,40 @@ mod tests {
 
     #[test]
     fn test_format_release_age_1_hour() {
-        let now = Utc::now();
-        let released = now - Duration::hours(1);
+        let now = Timestamp::now();
+        let released = now - SignedDuration::from_hours(1);
         let age = format_release_age(released);
         assert_eq!(age, "1 hour ago");
     }
 
     #[test]
     fn test_format_release_age_1_minute() {
-        let now = Utc::now();
-        let released = now - Duration::minutes(1);
+        let now = Timestamp::now();
+        let released = now - SignedDuration::from_mins(1);
         let age = format_release_age(released);
         assert_eq!(age, "1 min ago");
     }
 
     #[test]
     fn test_format_release_age_1_week() {
-        let now = Utc::now();
-        let released = now - Duration::days(7);
+        let now = Timestamp::now();
+        let released = now - days(7);
         let age = format_release_age(released);
         assert_eq!(age, "1 week ago");
     }
 
     #[test]
     fn test_format_release_age_1_month() {
-        let now = Utc::now();
-        let released = now - Duration::days(30);
+        let now = Timestamp::now();
+        let released = now - days(30);
         let age = format_release_age(released);
         assert_eq!(age, "1 month ago");
     }
 
     #[test]
     fn test_format_release_age_future_date() {
-        let now = Utc::now();
-        let released = now + Duration::days(5);
+        let now = Timestamp::now();
+        let released = now + days(5);
         let age = format_release_age(released);
         assert_eq!(age, "just now");
     }

@@ -69,8 +69,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -167,14 +167,11 @@ impl Registry for RubyGemsRegistry {
             Ok(response) if response.status().is_success() => {
                 let version_list: Vec<VersionResponse> = response.json().await.unwrap_or_default();
                 let versions: Vec<String> = version_list.iter().map(|v| v.number.clone()).collect();
-                let dates: HashMap<String, DateTime<Utc>> = version_list
+                let dates: HashMap<String, Timestamp> = version_list
                     .into_iter()
                     .filter_map(|v| {
-                        v.created_at.as_ref().and_then(|time_str| {
-                            DateTime::parse_from_rfc3339(time_str)
-                                .ok()
-                                .map(|dt| (v.number.clone(), dt.with_timezone(&Utc)))
-                        })
+                        let released_at = v.created_at.as_ref()?.parse().ok()?;
+                        Some((v.number, released_at))
                     })
                     .collect();
                 (versions, dates)
@@ -183,9 +180,9 @@ impl Registry for RubyGemsRegistry {
                 // Fallback to just latest version with its date
                 let mut dates = HashMap::new();
                 if let Some(time_str) = &gem.version_created_at
-                    && let Ok(dt) = DateTime::parse_from_rfc3339(time_str)
+                    && let Ok(released_at) = time_str.parse()
                 {
-                    dates.insert(gem.version.clone(), dt.with_timezone(&Utc));
+                    dates.insert(gem.version.clone(), released_at);
                 }
                 (vec![gem.version.clone()], dates)
             }
@@ -221,6 +218,51 @@ impl Registry for RubyGemsRegistry {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn release_dates_come_from_the_version_list_or_the_gem_itself() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        // Given a gem with a version list, and one whose version list is missing
+        let server = MockServer::start().await;
+        for name in ["rake", "unlisted"] {
+            Mock::given(path(format!("/gems/{name}.json")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "name": name,
+                    "version": "13.4.2",
+                    "version_created_at": "2026-04-16T04:47:46.997Z"
+                })))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/versions/rake.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"number": "13.4.2", "created_at": "2026-04-16T04:47:46.997Z"},
+                {"number": "13.4.1", "created_at": "2026-04-01T00:00:00.000Z"}
+            ])))
+            .mount(&server)
+            .await;
+        let registry = RubyGemsRegistry {
+            client: create_shared_client().unwrap(),
+            base_url: server.uri(),
+        };
+
+        // When both are fetched
+        let listed = registry.get_version_info("rake").await.unwrap();
+        let unlisted = registry.get_version_info("unlisted").await.unwrap();
+
+        // Then each has the dates its responses carry
+        let latest = Some("2026-04-16T04:47:46.997Z".parse().unwrap());
+        assert_eq!(listed.get_release_date("13.4.2"), latest);
+        assert_eq!(
+            listed.get_release_date("13.4.1"),
+            Some("2026-04-01T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(unlisted.get_release_date("13.4.2"), latest);
+    }
+
     #[test]
     fn test_rubygems_url_format() {
         let base_url = "https://rubygems.org/api/v1";

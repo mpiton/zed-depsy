@@ -323,6 +323,57 @@ async fn test_scan_html_output() {
     );
 }
 
+/// Runs a scan in the given time zone and returns the date its report prints.
+#[cfg(unix)]
+async fn scan_report_date(output: &str, marker: &str, time_zone: &str) -> String {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{ "vulns": [] }, { "vulns": [] }]
+        })))
+        .mount(&server)
+        .await;
+
+    let result = Command::new(depsy_lsp_bin())
+        .env("OSV_ENDPOINT", server.uri())
+        .env("TZ", time_zone)
+        .args(["scan", "--output", output, "--file"])
+        .arg(fixture_path("npm-project-with-lockfile/package.json"))
+        .output()
+        .expect("failed to run depsy-lsp");
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let (_, rest) = stdout
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("no {marker:?} in the report, stdout=\n{stdout}"));
+    rest.split(['\n', '<']).next().unwrap().to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reports_print_the_local_date_as_year_month_day() {
+    for (output, marker) in [
+        ("markdown", "**Date**: "),
+        ("html", "<strong>Date:</strong> "),
+    ] {
+        // Given two zones 26 hours apart, which are never on the same day.
+        // POSIX offsets count west of UTC, so these are UTC+14 and UTC-12.
+        let east = scan_report_date(output, marker, "EAST-14").await;
+        let west = scan_report_date(output, marker, "WEST+12").await;
+
+        // Then each report has its own zone's date
+        for date in [&east, &west] {
+            let shape: String = date
+                .chars()
+                .map(|c| if c.is_ascii_digit() { '0' } else { c })
+                .collect();
+            assert_eq!(shape, "0000-00-00", "{output} report date: {date}");
+        }
+        assert!(west < east, "{output}: {west} should be before {east}");
+    }
+}
+
 #[tokio::test]
 async fn test_scan_pnpm_workspace_catalogs_queries_npm_ecosystem() {
     let server = MockServer::start().await;

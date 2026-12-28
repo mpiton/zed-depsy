@@ -200,7 +200,7 @@ Note the offsets are **line-relative byte offsets**, not file-relative. This mak
 
 ### `VersionInfo` (`depsy-lsp/src/registries/mod.rs`)
 
-Returned by every registry client. Contains `latest`, `latest_prerelease`, `versions: Vec<String>`, `description`, `homepage`, `repository`, `license`, `vulnerabilities`, `deprecated`, `yanked_versions`, `release_dates: HashMap<String, DateTime<Utc>>`, `transitive_vulnerabilities`. The cached `VersionInfo` never carries OSV data: readers overlay the result for the dependency's resolved version with `apply_osv_result` or `cached_version_info`, which also drops advisories that older releases stored in SQLite. Registry clients themselves never query OSV.
+Returned by every registry client. Contains `latest`, `latest_prerelease`, `versions: Vec<String>`, `description`, `homepage`, `repository`, `license`, `vulnerabilities`, `deprecated`, `yanked_versions`, `release_dates: HashMap<String, Timestamp>`, `transitive_vulnerabilities`. The cached `VersionInfo` never carries OSV data: readers overlay the result for the dependency's resolved version with `apply_osv_result` or `cached_version_info`, which also drops advisories that older releases stored in SQLite. Registry clients themselves never query OSV.
 
 ### `DocumentState` (`depsy-lsp/src/document.rs`)
 

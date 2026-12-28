@@ -5,6 +5,7 @@
 
 use core::fmt;
 
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use tower_lsp::lsp_types::Url;
 
@@ -86,7 +87,11 @@ pub fn fmt_markdown_report(
              **File**: {}",
             uri.path()
         )?;
-        writeln!(f, "**Date**: {}\n", chrono::Local::now().format("%Y-%m-%d"))?;
+        writeln!(
+            f,
+            "**Date**: {}\n",
+            ZonedDateTime::now().strftime("%Y-%m-%d")
+        )?;
         writeln!(
             f,
             "## Summary\n\
@@ -172,7 +177,7 @@ pub fn fmt_html_report(
     transitive: &[TransitiveVulnerabilityReportEntry],
 ) -> impl fmt::Display + fmt::Debug {
     let file_e = html_escape(file);
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
 
     fmt::from_fn(move |f| {
         writeln!(f, "<!DOCTYPE html>")?;
@@ -442,6 +447,16 @@ mod tests {
         assert!(report.contains("# Vulnerability Report"));
         assert!(report.contains("## No vulnerabilities found"));
         assert!(report.contains("✅ All dependencies are free of known security vulnerabilities."));
+    }
+
+    #[test]
+    fn markdown_report_date_is_year_month_day() {
+        let uri = Url::parse("file:///project/Cargo.toml").unwrap();
+
+        let report = generate_markdown_report(&uri, &VulnerabilitySummary::default(), &[]);
+
+        let shape = report.replace(|c: char| c.is_ascii_digit(), "0");
+        assert!(shape.contains("**Date**: 0000-00-00\n"), "got:\n{report}");
     }
 
     fn generate_html_report(

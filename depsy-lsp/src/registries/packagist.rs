@@ -65,8 +65,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -210,14 +210,11 @@ impl Registry for PackagistRegistry {
             .is_some_and(|v| !matches!(v, serde_json::Value::Bool(false)));
 
         // Collect release dates
-        let release_dates: HashMap<String, DateTime<Utc>> = entries
+        let release_dates: HashMap<String, Timestamp> = entries
             .iter()
             .filter_map(|e| {
-                e.time.as_ref().and_then(|time_str| {
-                    DateTime::parse_from_rfc3339(time_str)
-                        .ok()
-                        .map(|dt| (e.version.clone(), dt.with_timezone(&Utc)))
-                })
+                let released_at = e.time.as_ref()?.parse().ok()?;
+                Some((e.version.clone(), released_at))
             })
             .collect();
 
@@ -288,6 +285,38 @@ fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn release_times_are_converted_to_utc() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/p2/monolog/monolog.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "packages": {"monolog/monolog": [
+                    {"version": "3.14.0", "time": "2026-12-15T21:55:19+00:00"},
+                    {"version": "3.13.0", "time": "2026-06-01T01:30:00+02:00"}
+                ]}
+            })))
+            .mount(&server)
+            .await;
+        let registry = PackagistRegistry {
+            client: create_shared_client().unwrap(),
+            base_url: server.uri(),
+        };
+
+        let info = registry.get_version_info("monolog/monolog").await.unwrap();
+
+        assert_eq!(
+            info.get_release_date("3.14.0"),
+            Some("2026-12-15T21:55:19Z".parse().unwrap())
+        );
+        assert_eq!(
+            info.get_release_date("3.13.0"),
+            Some("2026-05-31T23:30:00Z".parse().unwrap())
+        );
+    }
 
     #[test]
     fn test_is_dev_version() {

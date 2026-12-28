@@ -67,8 +67,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use hashbrown::HashMap;
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -230,7 +230,7 @@ impl Registry for PyPiRegistry {
             });
 
         // Extract release dates from releases (use the first file's upload_time for each version)
-        let release_dates: HashMap<String, DateTime<Utc>> = pypi_response
+        let release_dates: HashMap<String, Timestamp> = pypi_response
             .releases
             .iter()
             .filter_map(|(version, files)| {
@@ -262,11 +262,11 @@ impl Registry for PyPiRegistry {
 }
 
 /// Parse PyPI datetime format (ISO 8601 without timezone, assumed UTC)
-fn parse_pypi_datetime(s: &str) -> Option<DateTime<Utc>> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
-        .ok()
-        .map(|naive| naive.and_utc())
+fn parse_pypi_datetime(s: &str) -> Option<Timestamp> {
+    let uploaded_at = DateTime::strptime("%Y-%m-%dT%H:%M:%S", s)
+        .or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M:%S", s))
+        .ok()?;
+    TimeZone::UTC.to_timestamp(uploaded_at).ok()
 }
 
 /// Normalize Python package name according to PEP 503
@@ -313,6 +313,45 @@ fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upload_times_without_an_offset_are_read_as_utc() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        // Given releases whose `upload_time` has no offset, plus two that are not such a date
+        let server = MockServer::start().await;
+        Mock::given(path("/flask/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "info": {"version": "3.0.0"},
+                "releases": {
+                    "3.0.0": [{"upload_time": "2023-09-30T14:36:10"}],
+                    "2.0.0": [{"upload_time": "2021-05-11 21:41:20"}],
+                    "1.0.0": [{"upload_time": "2018-04-26"}],
+                    "0.1.0": [{"upload_time": null}]
+                }
+            })))
+            .mount(&server)
+            .await;
+        let registry = PyPiRegistry {
+            client: create_shared_client().unwrap(),
+            base_url: server.uri(),
+        };
+
+        // When the package is fetched
+        let info = registry.get_version_info("flask").await.unwrap();
+
+        // Then the two readable dates are kept as UTC and the others are left out
+        assert_eq!(info.release_dates.len(), 2);
+        assert_eq!(
+            info.get_release_date("3.0.0"),
+            Some("2023-09-30T14:36:10Z".parse().unwrap())
+        );
+        assert_eq!(
+            info.get_release_date("2.0.0"),
+            Some("2021-05-11T21:41:20Z".parse().unwrap())
+        );
+    }
 
     #[test]
     fn test_normalize_package_name() {

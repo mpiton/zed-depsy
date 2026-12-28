@@ -54,7 +54,7 @@ VersionInfo {
     deprecated: bool,                 // Deprecation status
     yanked: bool,                     // Whether latest is yanked
     yanked_versions: Vec<String>,     // List of yanked versions
-    release_dates: HashMap<String, DateTime<Utc>>, // Version timestamps
+    release_dates: HashMap<String, Timestamp>, // Version timestamps
 }
 ```
 

@@ -64,8 +64,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use hashbrown::HashMap;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -201,15 +201,12 @@ impl Registry for PubDevRegistry {
             .cloned();
 
         // Collect release dates
-        let release_dates: HashMap<String, DateTime<Utc>> = pkg
+        let release_dates: HashMap<String, Timestamp> = pkg
             .versions
             .iter()
             .filter_map(|v| {
-                v.published.as_ref().and_then(|time_str| {
-                    DateTime::parse_from_rfc3339(time_str)
-                        .ok()
-                        .map(|dt| (v.version.clone(), dt.with_timezone(&Utc)))
-                })
+                let released_at = v.published.as_ref()?.parse().ok()?;
+                Some((v.version.clone(), released_at))
             })
             .collect();
 
@@ -235,6 +232,38 @@ impl Registry for PubDevRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn published_dates_keep_their_microseconds() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        let release = json!({
+            "version": "1.7.0",
+            "pubspec": {},
+            "published": "2026-12-10T20:47:16.351550Z"
+        });
+        Mock::given(path("/packages/http"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "http",
+                "latest": release,
+                "versions": [release]
+            })))
+            .mount(&server)
+            .await;
+        let registry = PubDevRegistry {
+            client: create_shared_client().unwrap(),
+            base_url: server.uri(),
+        };
+
+        let info = registry.get_version_info("http").await.unwrap();
+
+        assert_eq!(
+            info.get_release_date("1.7.0"),
+            Some("2026-12-10T20:47:16.35155Z".parse().unwrap())
+        );
+    }
 
     #[test]
     fn test_is_prerelease() {
